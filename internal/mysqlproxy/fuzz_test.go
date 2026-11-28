@@ -15,7 +15,7 @@ func TestHandshakeResponseLenencOverflow(t *testing.T) {
 	for _, top := range []byte{0x80, 0xff} {
 		bad := append(append([]byte{}, hs...), 0xfe, 0, 0, 0, 0, 0, 0, 0, top)
 		bad = append(bad, make([]byte, 16)...)
-		user, db := parseHandshakeResponse(bad)
+		user, db, _ := parseHandshakeResponse(bad)
 		if user != "u" || db != "" {
 			t.Fatalf("top=%#x: user=%q db=%q", top, user, db)
 		}
@@ -88,9 +88,31 @@ func FuzzGreeting(f *testing.F) {
 	f.Add([]byte{10, 0})
 	f.Fuzz(func(t *testing.T, g []byte) {
 		greetingCaps(g)
+		greetingAuthPlugin(g)
+		authSwitchPlugin(g)
 		greetingVersion(g)
 		stripCapabilities(append([]byte{}, g...), 0x20|0x04000000)
 		handshakeCaps(g)
 		cString(g)
+	})
+}
+
+// FuzzResultTracker 는 서버가 정하는 응답 패킷 순서를 해석하는 결과 추적기를 확인합니다. 입력을
+// 길이 접두 패킷들로 나눠 순서대로 보여 줍니다.
+func FuzzResultTracker(f *testing.F) {
+	f.Add([]byte{1, 0x00, 3, 0x00, 1, 0}, uint32(0), byte(comQuery))
+	f.Add([]byte{1, 1, 3, 'd', 'e', 'f', 5, 0xfe, 0, 0, 2, 0, 2, 1, 'a', 5, 0xfe, 0, 0, 2, 0}, uint32(0), byte(comQuery))
+	f.Add([]byte{1, 2, 1, 'c', 1, 'c', 7, 0xfe, 0, 0, 2, 0, 0, 0}, uint32(clientDeprecateEOF), byte(comStmtExecute))
+	f.Add([]byte{9, 0xff, 0x48, 0x04, '#', '4', '2', '0', '0', '0'}, uint32(0), byte(comStmtPrepare))
+	f.Fuzz(func(t *testing.T, b []byte, caps uint32, cmd byte) {
+		tr := newResultTracker(caps)
+		tr.begin(1, cmd, "u")
+		for len(b) > 0 {
+			n := min(int(b[0]), len(b)-1)
+			if tr.observe(b[1:1+n]) != nil {
+				tr.begin(2, cmd, "u")
+			}
+			b = b[1+n:]
+		}
 	})
 }

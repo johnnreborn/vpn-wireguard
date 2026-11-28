@@ -25,25 +25,65 @@ import (
 	"time"
 )
 
-// maxLeafCache 는 캐시하는 리프 인증서의 최대 개수입니다. 리프 발급마다 키를 새로 생성하므로,
-// 터널 안 클라이언트가 서로 다른 SNI/목적지로 TLS 를 많이 열어도 메모리와 CPU 가 무한히 늘지
-// 않도록 LRU 로 가장 오래 안 쓴 것부터 버립니다. 버려진 이름은 다음에 쓰일 때 다시 발급됩니다.
+// maxLeafCache 는 캐시하는 리프 인증서의 최대 개수입니다. 터널 안 클라이언트가 서로 다른
+// SNI/목적지로 TLS 를 많이 열어도 메모리가 무한히 늘지 않도록 LRU 로 가장 오래 안 쓴 것부터
+// 버립니다. 버려진 이름은 다음에 쓰일 때 다시 발급됩니다.
 const maxLeafCache = 1024
+
+const (
+	// leafValidity 는 리프 인증서의 유효기간입니다(PRD §8.1).
+	leafValidity = 7 * 24 * time.Hour
+	// leafBackdate 는 클라이언트 시계가 늦어도 "아직 유효하지 않은" 인증서가 되지 않도록
+	// NotBefore 를 앞당기는 시간입니다.
+	leafBackdate = time.Hour
+	// leafRenewBefore 안에 만료되는 캐시 항목은 다시 발급합니다. 프로세스가 유효기간보다 오래
+	// 돌아도 만료된 인증서를 내주지 않고, 클라이언트 시계가 조금 빨라도 통과합니다.
+	leafRenewBefore = 24 * time.Hour
+	// probeName 은 클라이언트가 리프를 쓸 수 있는지 판정할 때 쓰는 인증서의 이름입니다.
+	probeName = "probe.invalid"
+	// rsaLeafBits 는 ECDSA 를 쓸 수 없는 클라이언트에게 주는 리프의 RSA 키 크기입니다.
+	rsaLeafBits = 2048
+)
+
+// LeafType 은 리프 인증서의 키 종류입니다.
+type LeafType int
+
+const (
+	LeafECDSA LeafType = iota // 기본. 대부분의 클라이언트
+	LeafRSA                   // ECDSA 를 쓸 수 없는 레거시 클라이언트(RSA 인증 스위트만 제안)
+	LeafNone                  // 어느 리프도 쓸 수 없음
+)
 
 type CA struct {
 	dir     string
 	cert    *x509.Certificate
 	key     *ecdsa.PrivateKey
 	certPEM []byte
+	// leafKey 는 ECDSA 리프가 같이 쓰는 P-256 키입니다(PRD §8.1). 프로세스마다 새로 만들고 저장하지
+	// 않습니다.
+	leafKey *ecdsa.PrivateKey
+	// rsaKey 는 RSA 리프가 같이 쓰는 키입니다. RSA 키 생성은 비싸고 필요한 클라이언트가 드물어, 처음
+	// 필요할 때 한 번만 만듭니다. 마찬가지로 저장하지 않습니다.
+	rsaOnce sync.Once
+	rsaKey  *rsa.PrivateKey
+	rsaErr  error
+	now     func() time.Time // 테스트에서 시간을 바꿉니다
 
 	mu    sync.Mutex
-	cache map[string]*list.Element // name -> *lruEntry 를 담은 리스트 원소
-	lru   *list.List               // 앞이 가장 최근, 뒤가 가장 오래됨
+	cache map[cacheKey]*list.Element // -> *lruEntry 를 담은 리스트 원소
+	lru   *list.List                 // 앞이 가장 최근, 뒤가 가장 오래됨
+}
+
+// cacheKey 는 이름과 키 종류입니다. 이름은 클라이언트가 보낸 SNI 이므로, 이름에 접두사를 붙여 구분하면
+// 그런 SNI 를 보내 다른 클라이언트의 캐시 항목을 덮을 수 있습니다.
+type cacheKey struct {
+	name string
+	leaf LeafType
 }
 
 // lruEntry 는 LRU 리스트의 한 원소입니다.
 type lruEntry struct {
-	name string
+	key  cacheKey
 	cert *tls.Certificate
 }
 
@@ -86,7 +126,7 @@ func load(dir, certPath, keyPath string) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newCA(dir, cert, key, certPEM), nil
+	return newCA(dir, cert, key, certPEM)
 }
 
 func create(dir, certPath, keyPath string) (*CA, error) {
@@ -128,70 +168,125 @@ func create(dir, certPath, keyPath string) (*CA, error) {
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		return nil, err
 	}
-	return newCA(dir, cert, key, certPEM), nil
+	return newCA(dir, cert, key, certPEM)
 }
 
-// newCA 는 빈 LRU 캐시를 가진 CA 를 만듭니다.
-func newCA(dir string, cert *x509.Certificate, key *ecdsa.PrivateKey, certPEM []byte) *CA {
-	return &CA{dir: dir, cert: cert, key: key, certPEM: certPEM, cache: map[string]*list.Element{}, lru: list.New()}
+// newCA 는 새 리프 키와 빈 LRU 캐시를 가진 CA 를 만듭니다.
+func newCA(dir string, cert *x509.Certificate, key *ecdsa.PrivateKey, certPEM []byte) (*CA, error) {
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("leaf key: %w", err)
+	}
+	return &CA{dir: dir, cert: cert, key: key, certPEM: certPEM, leafKey: leafKey, now: time.Now,
+		cache: map[cacheKey]*list.Element{}, lru: list.New()}, nil
 }
 
 // CertPath 는 CA 인증서가 디스크에 있는 경로를 반환합니다(운영자 출력용).
 func (c *CA) CertPath() string { return filepath.Join(c.dir, "ca.crt") }
 
-// CertFor 는 name(호스트 이름 또는 IP)에 유효하고 CA 가 서명한 ECDSA P-256 리프 인증서를 반환하며,
-// 처음 사용할 때 발급해서 캐시합니다. 최신 클라이언트는 모두 이것을 씁니다.
-func (c *CA) CertFor(name string) (*tls.Certificate, error) { return c.certFor(name, false) }
+// CertFor 는 name(호스트 이름 또는 IP)에 유효하고 CA 가 서명한 ECDSA 리프 인증서를 반환합니다.
+func (c *CA) CertFor(name string) (*tls.Certificate, error) { return c.leaf(name, LeafECDSA) }
 
-// CertForHello 는 클라이언트의 ClientHello 에 맞는 리프를 고릅니다. 기본은 ECDSA 이고, 클라이언트가
-// ECDSA 인증서로는 핸드셰이크할 수 없을 때만(RSA 인증 스위트만 쓰는 레거시 클라이언트: 구형 Java·
-// 임베디드 TLS 스택 등) RSA 리프를 발급합니다. RSA 키 생성은 비싸므로 필요한 이름에만, 한 번만
-// 만들어 같은 LRU 에 캐시합니다. 둘 다 맞지 않으면 ECDSA 를 돌려주고 핸드셰이크가 판정하게 둡니다.
+// CertForHello 는 name 의 리프를 hello 의 클라이언트가 쓸 수 있는 종류로 반환합니다. ECDSA 가 기본이고,
+// ECDSA 를 쓸 수 없는 클라이언트에게만 RSA 리프를 줍니다. 어느 것도 쓸 수 없으면 ECDSA 리프를 돌려주고
+// 핸드셰이크가 판정하게 둡니다. hello 는 프록시가 클라이언트에게 쓰는 설정(버전 하한 1.0, 호환
+// 스위트)으로 받은 것이어야 합니다.
 func (c *CA) CertForHello(name string, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	ec, err := c.certFor(name, false)
-	if err != nil || hello == nil || hello.SupportsCertificate(ec) == nil {
-		return ec, err
+	if c.LeafFor(hello) == LeafRSA {
+		return c.leaf(name, LeafRSA)
 	}
-	rc, err := c.certFor(name, true)
-	if err != nil {
-		return ec, nil
-	}
-	if hello.SupportsCertificate(rc) == nil {
-		return rc, nil
-	}
-	return ec, nil
+	return c.leaf(name, LeafECDSA)
 }
 
-func (c *CA) certFor(name string, rsaKey bool) (*tls.Certificate, error) {
-	key := name
-	if rsaKey {
-		key = "rsa|" + name
+// LeafFor 는 hello 를 보낸 클라이언트에게 줄 리프의 종류를 고릅니다. hello 의 조건은 CertForHello 와
+// 같습니다. 판정할 수 없으면(nil) LeafECDSA 를 돌려줘 평소대로 처리하게 합니다.
+func (c *CA) LeafFor(hello *tls.ClientHelloInfo) LeafType {
+	if hello == nil {
+		return LeafECDSA
 	}
+	h := *hello
+	h.ServerName = "" // 이름이 아니라 키 종류만 봅니다
+	probe, err := c.leaf(probeName, LeafECDSA)
+	if err != nil || h.SupportsCertificate(probe) == nil {
+		return LeafECDSA
+	}
+	// RSA 키는 ECDSA 를 쓸 수 없는 클라이언트가 처음 올 때 만들어집니다.
+	if probe, err = c.leaf(probeName, LeafRSA); err == nil && h.SupportsCertificate(probe) == nil {
+		return LeafRSA
+	}
+	return LeafNone
+}
+
+// ClientSupportsLeaf 는 hello 를 보낸 클라이언트가 이 CA 의 리프(ECDSA 나 RSA)로 핸드셰이크할 수 있는지
+// 알려 줍니다. 쓸 수 없는 연결은 핸드셰이크를 시작하기 전에 통과시켜야 합니다(시작한 뒤에는 되돌릴 수
+// 없음). hello 는 transparent.PeekHello 가 돌려준 것이어야 합니다.
+func (c *CA) ClientSupportsLeaf(hello *tls.ClientHelloInfo) bool { return c.LeafFor(hello) != LeafNone }
+
+// leaf 는 name 의 kind 리프를 돌려줍니다. 발급 결과는 캐시해서 만료가 가까워질 때까지 재사용합니다.
+func (c *CA) leaf(name string, kind LeafType) (*tls.Certificate, error) {
+	key := cacheKey{name: name, leaf: kind}
+	now := c.now()
 	c.mu.Lock()
 	if el, ok := c.cache[key]; ok {
-		c.lru.MoveToFront(el)
-		tc := el.Value.(*lruEntry).cert
-		c.mu.Unlock()
-		return tc, nil
+		if tc := el.Value.(*lruEntry).cert; fresh(tc, now) {
+			c.lru.MoveToFront(el)
+			c.mu.Unlock()
+			return tc, nil
+		}
+		c.lru.Remove(el)
+		delete(c.cache, key)
 	}
 	c.mu.Unlock()
 
-	var priv crypto.Signer
-	var err error
-	if rsaKey {
-		priv, err = rsa.GenerateKey(rand.Reader, 2048)
-	} else {
-		priv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tc, err := c.issue(name, kind, now)
+	if err != nil {
+		return nil, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 발급하는 사이 다른 고루틴이 같은 이름을 먼저 넣었을 수 있습니다. 그러면 그것을 재사용합니다.
+	if el, ok := c.cache[key]; ok {
+		c.lru.MoveToFront(el)
+		return el.Value.(*lruEntry).cert, nil
+	}
+	c.cache[key] = c.lru.PushFront(&lruEntry{key: key, cert: tc})
+	for c.lru.Len() > maxLeafCache {
+		oldest := c.lru.Back()
+		c.lru.Remove(oldest)
+		delete(c.cache, oldest.Value.(*lruEntry).key)
+	}
+	return tc, nil
+}
+
+// fresh 는 캐시한 리프를 그대로 써도 되는지 알려 줍니다.
+func fresh(tc *tls.Certificate, now time.Time) bool {
+	return now.Before(tc.Leaf.NotAfter.Add(-leafRenewBefore))
+}
+
+// signer 는 kind 리프의 개인키와 키 용도입니다.
+func (c *CA) signer(kind LeafType) (crypto.Signer, x509.KeyUsage, error) {
+	if kind != LeafRSA {
+		return c.leafKey, x509.KeyUsageDigitalSignature, nil
+	}
+	c.rsaOnce.Do(func() { c.rsaKey, c.rsaErr = rsa.GenerateKey(rand.Reader, rsaLeafBits) })
+	if c.rsaErr != nil {
+		return nil, 0, fmt.Errorf("RSA leaf key: %w", c.rsaErr)
+	}
+	// 정적 RSA 키 교환은 클라이언트가 이 키로 암호화하므로 keyEncipherment 가 필요합니다.
+	return c.rsaKey, x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, nil
+}
+
+func (c *CA) issue(name string, kind LeafType, now time.Time) (*tls.Certificate, error) {
+	priv, usage, err := c.signer(kind)
 	if err != nil {
 		return nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: randSerial(),
 		Subject:      pkix.Name{CommonName: name},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(1, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		NotBefore:    now.Add(-leafBackdate),
+		NotAfter:     now.Add(leafValidity),
+		KeyUsage:     usage,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	if ip := net.ParseIP(name); ip != nil {
@@ -207,26 +302,11 @@ func (c *CA) certFor(name string, rsaKey bool) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	tc := &tls.Certificate{
+	return &tls.Certificate{
 		Certificate: [][]byte{der, c.cert.Raw},
 		PrivateKey:  priv,
 		Leaf:        leaf, // SupportsCertificate 가 핸드셰이크마다 다시 파싱하지 않게 합니다
-	}
-	c.mu.Lock()
-	// 발급하는 사이 다른 고루틴이 같은 이름을 먼저 넣었을 수 있습니다. 그러면 그것을 재사용합니다.
-	if el, ok := c.cache[key]; ok {
-		c.lru.MoveToFront(el)
-		tc = el.Value.(*lruEntry).cert
-	} else {
-		c.cache[key] = c.lru.PushFront(&lruEntry{name: key, cert: tc})
-		for c.lru.Len() > maxLeafCache {
-			oldest := c.lru.Back()
-			c.lru.Remove(oldest)
-			delete(c.cache, oldest.Value.(*lruEntry).name)
-		}
-	}
-	c.mu.Unlock()
-	return tc, nil
+	}, nil
 }
 
 // ModernCipherSuites 는 Go 가 안전하다고 분류한 스위트(ECDHE 키 교환, AEAD 또는 AES-CBC-SHA)만의
@@ -255,6 +335,22 @@ func CompatCipherSuites() []uint16 {
 		}
 	}
 	return ids
+}
+
+// Incompatible 은 TLS 핸드셰이크 오류가 프로토콜 버전·암호 스위트 비호환 때문인지 판별합니다(상대가 보낸
+// 경고, 또는 상대가 고른 버전·스위트를 Go 가 거부한 오류). 인증서 문제나 연결 끊김은 해당하지 않습니다.
+func Incompatible(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, k := range []string{"handshake failure", "protocol version not supported", "insufficient security level",
+		"unsupported protocol version", "unconfigured cipher suite", "no cipher suite supported", "no supported versions"} {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return false
 }
 
 func randSerial() *big.Int {

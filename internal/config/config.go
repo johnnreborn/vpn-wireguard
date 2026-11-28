@@ -1,7 +1,8 @@
 // Package config 는 프록시의 두 설정 파일을 읽습니다.
 //
 //   - proxy.yaml: 동작 설정(QUIC 모드, DNS, 내부망 허용 목록, 관리 화면, 로깅 등)
-//   - policy.yaml: 접근 제어 정책(위에서 아래로 평가하는 rules 목록과 전송 중 변조 modify)
+//   - policy.yaml: 접근 제어 정책(위에서 아래로 평가하는 rules 목록과 전송 중 변조 modify),
+//     인스펙션 대상 선별과 수동 bypass 목록(intercept)
 //
 // 두 파일 모두 알 수 없는 키를 오류로 처리합니다. "hosst" 처럼 철자가 틀린 매처는 그대로 두면
 // 조용히 사라져서, 운영자가 의도한 것보다 훨씬 넓은 규칙이 남게 되기 때문입니다. 오류에는 파일과
@@ -38,13 +39,17 @@ type Config struct {
 	// 달리 나열한 호스트에만 적용됩니다.
 	UpstreamInsecureHosts []string
 
+	// UpstreamMinVersion 은 업스트림 TLS 의 버전 하한("1.0", "1.1", "1.2")입니다. 비어 있으면 1.2 이며,
+	// 1.0·1.1 만 지원하는 서버에 접속해야 할 때만 낮춥니다(PRD §8.3).
+	UpstreamMinVersion string
+
 	// QUICMode 는 HTTP/3 동작을 제어합니다. "block"(기본값)은 UDP/443 을 거부하고
 	// Alt-Svc 를 제거해서 클라이언트가 검사 가능한 TCP 경로를 쓰게 하고, "mitm" 은 QUIC 을
 	// 종단해 역프록시하며, "passthrough" 는 그대로 통과시킵니다.
 	QUICMode string
 
 	Detection       DetectionConfig
-	Intercept       InterceptConfig
+	HTTP            HTTPConfig
 	DNS             DNSConfig
 	InternalNetwork InternalNetworkConfig
 	Admin           AdminConfig
@@ -60,6 +65,10 @@ type Config struct {
 	// Modify 는 전송 중 변조입니다. 접근 제어가 아니므로 rules 와 달리 일치하는 항목을 모두
 	// 적용합니다.
 	Modify ModifyConfig
+	// Intercept 는 인스펙션 대상 선별과 수동 bypass 목록입니다(PRD §6.4, §7.2).
+	Intercept InterceptConfig
+	// InterceptInProxy 는 intercept 를 예전 위치(proxy.yaml)에서 읽었다는 뜻입니다.
+	InterceptInProxy bool
 
 	// 오류 위치 표시에 쓰는 정보입니다(파일에서 읽었을 때만 채워집니다).
 	policySrc source
@@ -104,6 +113,15 @@ func (c *Config) PolicyError(path string, err error) error {
 	return c.policySrc.error(path, err)
 }
 
+// InterceptError 는 intercept 섹션의 path 위치에 대한 오류를 만듭니다. 그 섹션을 읽은 파일을
+// 가리킵니다.
+func (c *Config) InterceptError(path string, err error) error {
+	if c.InterceptInProxy {
+		return c.ProxyError(path, err)
+	}
+	return c.PolicyError(path, err)
+}
+
 // ProxyError 는 동작 설정 파일의 path 위치에 대한 오류를 만듭니다.
 func (c *Config) ProxyError(path string, err error) error {
 	return c.proxySrc.error(path, err)
@@ -142,6 +160,13 @@ type DetectionConfig struct {
 	// 그래서 탐지가 교착 위험 없이 이곳에서 넉넉하게 기다릴 수 있고, 느린 클라이언트도
 	// 가로채기를 피하지 못합니다. 기본값은 흔히 쓰는 웹 포트입니다.
 	ClientFirstPorts []int `yaml:"client_first_ports"`
+}
+
+// HTTPConfig 는 HTTP 처리 설정입니다.
+type HTTPConfig struct {
+	// BlockDomainFronting 은 TLS SNI 와 Host(:authority)가 다른 요청을 차단합니다. 기본값(false)은
+	// 경고만 남깁니다(PRD §6.3).
+	BlockDomainFronting bool `yaml:"block_domain_fronting"`
 }
 
 // InterceptConfig 는 관심 있는 트래픽으로 가로채기를 좁힙니다. 두 목록이 모두 비어
@@ -386,9 +411,13 @@ type proxyFile struct {
 		Insecure      bool     `yaml:"insecure"`
 		CAFile        string   `yaml:"ca_file"`
 		InsecureHosts []string `yaml:"insecure_hosts"`
+		MinVersion    string   `yaml:"min_version"`
 	} `yaml:"upstream_tls"`
-	Detection       DetectionConfig       `yaml:"detection"`
-	Intercept       InterceptConfig       `yaml:"intercept"`
+	Detection DetectionConfig `yaml:"detection"`
+	HTTP      HTTPConfig      `yaml:"http"`
+	// Intercept 는 policy.yaml 로 옮겼습니다. 예전 설정이 조용히 사라지지 않도록 여기에서도 받고
+	// 경고합니다.
+	Intercept       *InterceptConfig      `yaml:"intercept"`
 	DNS             DNSConfig             `yaml:"dns"`
 	InternalNetwork InternalNetworkConfig `yaml:"internal_network"`
 	Admin           AdminConfig           `yaml:"admin"`
@@ -399,10 +428,11 @@ type proxyFile struct {
 
 // policyFile 은 policy.yaml 의 형식입니다.
 type policyFile struct {
-	Version int          `yaml:"version"`
-	Default string       `yaml:"default"`
-	Rules   []Rule       `yaml:"rules"`
-	Modify  ModifyConfig `yaml:"modify"`
+	Version   int              `yaml:"version"`
+	Default   string           `yaml:"default"`
+	Intercept *InterceptConfig `yaml:"intercept"`
+	Rules     []Rule           `yaml:"rules"`
+	Modify    ModifyConfig     `yaml:"modify"`
 }
 
 // Default 는 빈(감사 전용, 모두 허용) 설정을 반환합니다.
@@ -445,7 +475,11 @@ func (c *Config) ParseProxy(name string, b []byte) error {
 	c.UpstreamInsecure = f.UpstreamTLS.Insecure
 	c.UpstreamCAFile = f.UpstreamTLS.CAFile
 	c.UpstreamInsecureHosts = f.UpstreamTLS.InsecureHosts
-	c.Detection, c.Intercept, c.DNS = f.Detection, f.Intercept, f.DNS
+	c.UpstreamMinVersion = f.UpstreamTLS.MinVersion
+	c.Detection, c.HTTP, c.DNS = f.Detection, f.HTTP, f.DNS
+	if f.Intercept != nil {
+		c.Intercept, c.InterceptInProxy = *f.Intercept, true
+	}
 	c.InternalNetwork, c.Admin, c.Logging = f.InternalNetwork, f.Admin, f.Logging
 	c.MySQL, c.SSH = f.MySQL, f.SSH
 	return nil
@@ -471,6 +505,12 @@ func (c *Config) ParsePolicy(name string, b []byte) error {
 	}
 	c.policySrc = src
 	c.Rules, c.Modify = f.Rules, f.Modify
+	if f.Intercept != nil {
+		if c.InterceptInProxy {
+			return src.error("intercept", errors.New("is also set in the proxy settings file; keep it only in the policy file"))
+		}
+		c.Intercept = *f.Intercept
+	}
 	return nil
 }
 

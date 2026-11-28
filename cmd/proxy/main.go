@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -89,7 +89,8 @@ func main() {
 		}
 		return
 	}
-	disableHTTP2ExtendedConnect()
+	// WebSocket over HTTP/2(RFC 8441)를 광고합니다. 다시 실행하므로 다른 초기화보다 먼저 합니다.
+	httpproxy.EnableExtendedConnect()
 
 	var listen, caDir, vpnIface, stateDir, clientsDir, certsDir, logDir, socket string
 	var paths configPaths
@@ -618,8 +619,12 @@ func (f *flow) serveClientFirst(conn net.Conn, buf []byte) {
 	addr, port := f.dst.Addr(), f.dst.Port()
 
 	sni := ""
+	var hello *tls.ClientHelloInfo
 	if proto == detect.TLS {
-		sni, conn = transparent.PeekClientHello(conn, helloTimeout)
+		hello, conn = transparent.PeekHello(conn, helloTimeout)
+		if hello != nil {
+			sni = hello.ServerName
+		}
 		f.identifyHost(sni, clientAddrString(f.src))
 	}
 
@@ -661,6 +666,16 @@ func (f *flow) serveClientFirst(conn net.Conn, buf []byte) {
 			transparent.Passthrough(conn, f.dst)
 			return
 		}
+	}
+
+	// 프록시의 리프는 ECDSA P-256 이고, ECDSA 를 쓸 수 없는 클라이언트에게는 RSA 를 줍니다. 어느 것도
+	// 쓸 수 없는 클라이언트는 핸드셰이크를 시작하기 전에 통과시킵니다(시작한 뒤에는 되돌릴 수 없음). 자동
+	// 통과와 같은 이유로, HTTP 차단 규칙이 걸릴 수 있는 호스트는 TLS 설정만 바꿔 정책을 피할 수 없도록
+	// 통과시키지 않습니다.
+	if proto == detect.TLS && !f.d.ca.ClientSupportsLeaf(hello) && !f.pol.HTTPRulesMayMatch(sni) {
+		f.logFlow("accepted", proto, sni, false, bypass(verdict), "bypass_reason", "the client cannot use the proxy certificate")
+		transparent.Passthrough(conn, f.dst)
+		return
 	}
 
 	switch proto {
@@ -903,33 +918,4 @@ func envInt(key string, def int) int {
 		return v
 	}
 	return def
-}
-
-// disableHTTP2ExtendedConnect 는 HTTP/2 의 RFC 8441(Extended CONNECT /
-// WebSocket-over-h2) 광고를 끕니다. golang.org/x/net/http2 는 패키지 init() 에서
-// GODEBUG 환경 변수로 이 값을 읽으므로, 여기에 영향을 주려면 그 init() 이 실행되기
-// 전에 변수를 설정하는 수밖에 없습니다. 그래서 변수를 설정한 채로 자기 자신을 한 번
-// re-exec 합니다. syscall.Exec 은 프로세스 이미지를 교체하고(PID 는 그대로이므로
-// entrypoint 의 시그널 전달도 계속 동작함), 새로 시작된 http2 init() 이 그 값을
-// 보게 됩니다. 이것이 없으면 Chrome/Firefox 가 HTTP/2 위의 WebSocket 을 협상하는데,
-// 이 프록시는 그것을 종단하지 않으므로 업그레이드가 실패합니다. 이것을 끄면 브라우저는
-// HTTP/1.1 WebSocket 으로 폴백하고, 이는 릴레이되고 감사됩니다.
-func disableHTTP2ExtendedConnect() {
-	const want = "http2xconnect=0"
-	cur := os.Getenv("GODEBUG")
-	if strings.Contains(cur, want) {
-		return // 이미 설정되어 있습니다(예: re-exec 된 프로세스, 또는 운영자가 설정한 경우)
-	}
-	next := want
-	if cur != "" {
-		next = cur + "," + want
-	}
-	if err := os.Setenv("GODEBUG", next); err != nil {
-		return
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return // best-effort: 계속 실행합니다. 영향을 받는 것은 h2 WebSocket 뿐입니다
-	}
-	_ = syscall.Exec(exe, os.Args, os.Environ())
 }

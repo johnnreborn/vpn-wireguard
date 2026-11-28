@@ -108,7 +108,7 @@ func TestRequestLogShowsOriginalHeadersAndChanges(t *testing.T) {
 	for _, want := range []string{
 		`"src":"127.0.0.1:`,
 		`"reqHeaders":"Accept-Encoding: br; User-Agent: Go-http-client/1.1; X-Test: 1"`,
-		`"reqHeadersChanged":"Accept-Encoding: <removed>; X-Test: <removed>; X-Vpn-Audit: req"`,
+		`"reqHeadersChanged":"X-Test: <removed>; X-Vpn-Audit: req"`, // Accept-Encoding 은 그대로 전달
 		`Alt-Svc: h3=\":443\"`, // 업스트림이 보낸 그대로
 		`"respHeadersChanged":"Alt-Svc: <removed>"`,
 	} {

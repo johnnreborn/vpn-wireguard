@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vpnproxy/internal/safe"
+	"vpnproxy/internal/tlsmitm"
 )
 
 // halfCloseIdle 은 half-close 된 연결이 유휴 상태로 머물 수 있는 시간을 제한합니다.
@@ -163,22 +164,24 @@ func (r *recordingConn) Close() error                { return nil }
 
 var errHelloCaptured = errors.New("client hello captured")
 
-// PeekClientHello 는 c 의 TLS ClientHello 에서 SNI 를 반환하고, 읽은 모든 바이트를
-// 재생하는 conn 도 함께 반환합니다. 그래서 플로우를 종단하기로 확정하기 전에 가로챌지
-// 우회할지 결정할 수 있습니다. 파싱할 수 없는 hello 는 빈 SNI 를 돌려주며, 바이트는
-// 그래도 재생됩니다.
-func PeekClientHello(c net.Conn, timeout time.Duration) (string, net.Conn) {
+// PeekHello 는 c 의 TLS ClientHello 를 반환하고, 읽은 모든 바이트를 재생하는 conn 도 함께
+// 반환합니다. 그래서 플로우를 종단하기로 확정하기 전에 가로챌지 우회할지 결정할 수 있습니다.
+// 파싱할 수 없는 hello 는 nil 이며, 바이트는 그래도 재생됩니다. 반환한 hello 의
+// SupportsCertificate 는 프록시가 클라이언트에게 쓰는 버전 하한(1.0)과 호환 스위트로 판정합니다.
+func PeekHello(c net.Conn, timeout time.Duration) (*tls.ClientHelloInfo, net.Conn) {
 	rec := &recordingConn{Conn: c}
-	var sni string
+	var hello *tls.ClientHelloInfo
 	_ = c.SetReadDeadline(time.Now().Add(timeout))
 	_ = tls.Server(rec, &tls.Config{
+		MinVersion:   tls.VersionTLS10,
+		CipherSuites: tlsmitm.CompatCipherSuites(),
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
-			sni = h.ServerName
+			hello = h
 			return nil, errHelloCaptured
 		},
 	}).Handshake()
 	_ = c.SetReadDeadline(time.Time{})
-	return sni, &prefixConn{Conn: c, prefix: rec.buf.Bytes()}
+	return hello, &prefixConn{Conn: c, prefix: rec.buf.Bytes()}
 }
 
 // closeWriter 는 *net.TCPConn 과 *tls.Conn 이 만족합니다.

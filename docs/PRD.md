@@ -241,7 +241,7 @@ HTTP/3 미지원 구현에서 QUIC을 그대로 통과시키면 브라우저 트
 - 다음 경우 해당 (피어, SNI) 조합을 자동 bypass 목록에 1시간 등록하고, 다음 연결부터 passthrough로 처리한다.
   - 클라이언트가 위조 인증서를 거부함 (`unknown_ca`, `bad_certificate` alert): 인증서 피닝 앱
   - 업스트림이 CertificateRequest를 보냄: mTLS
-  - ClientHello에 ECH 확장이 있음
+  - 클라이언트가 핸드셰이크를 `ech_required` alert로 거부함: ECH 사용 클라이언트. 프록시는 안쪽 ClientHello를 복호화할 수 없어 바깥 SNI(public_name)로 종단하므로, 실제로 ECH를 쓰던 클라이언트는 핸드셰이크를 마친 뒤 이 alert를 보내고 끊는다. 등록 키의 SNI는 바깥 SNI다. 브라우저는 ECH를 쓰지 않을 때도 GREASE ECH 확장을 보내므로, ClientHello에 ECH 확장이 있다는 것만으로는 등록하지 않는다.
 - 수동 bypass 목록(금융, OS 업데이트 도메인 등)을 정책 파일에서 관리한다.
 - passthrough·bypass 세션도 5-tuple, SNI, 바이트 수, 지속 시간, bypass 사유를 로깅한다.
 
@@ -254,6 +254,7 @@ HTTP/3 미지원 구현에서 QUIC을 그대로 통과시키면 브라우저 트
 - ClientHello의 SNI로 leaf 인증서를 동적 발급하고, SAN에 SNI 값을 넣는다.
 - SNI가 없는 연결(IP 직접 접속)은 목적지 IP를 SAN IP로 넣어 발급한다.
 - leaf 키는 ECDSA P-256 하나를 재사용하고, 유효기간은 짧게(기본 7일) 둔다. 발급 결과는 LRU 캐시로 재사용한다.
+- ECDSA 인증서를 쓸 수 없는 클라이언트(RSA 인증 스위트만 제안)에는 RSA-2048 키 하나를 추가로 두고 그 키의 leaf를 발급한다(유효기간과 캐시는 위와 같다). RSA 키는 처음 필요할 때 만든다. 클라이언트가 암호 스위트를 골라 인스펙션을 피할 수 없게 하기 위해서다. 두 종류의 leaf를 모두 쓸 수 없는 클라이언트만 passthrough하며, 차단 규칙이 적용될 수 있는 대상은 passthrough하지 않는다.
 
 ### 8.2 핸드셰이크 순서와 ALPN
 

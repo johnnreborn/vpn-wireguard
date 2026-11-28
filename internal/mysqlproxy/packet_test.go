@@ -48,7 +48,7 @@ func TestParseHandshakeResponse(t *testing.T) {
 	pkt = append(pkt, []byte("demo")...)
 	pkt = append(pkt, 0) // 스키마 NUL
 
-	user, db := parseHandshakeResponse(pkt)
+	user, db, _ := parseHandshakeResponse(pkt)
 	if user != "auditor" || db != "demo" {
 		t.Fatalf("user=%q db=%q", user, db)
 	}

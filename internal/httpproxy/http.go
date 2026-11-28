@@ -49,6 +49,23 @@ type Target struct {
 	Dst netip.AddrPort // 다이얼할 원래(DNAT 이전) 목적지
 	TLS bool           // 업스트림과 TLS 로 통신할지 여부
 	SNI string         // 업스트림 ServerName / 리프 CN
+
+	// upstream 은 클라이언트 핸드셰이크 전에 맺은 업스트림이고, clientALPN 은 클라이언트와 협상한
+	// ALPN 입니다. HandleTLS 만 채웁니다. 업스트림을 새로 맺을 때도 클라이언트와 같은 HTTP 버전을
+	// 제안합니다.
+	upstream   *primedUpstream
+	clientALPN string
+}
+
+// upstreamALPN 은 업스트림을 새로 맺을 때 제안할 ALPN 입니다.
+func (t Target) upstreamALPN() []string {
+	switch {
+	case t.upstream == nil || t.clientALPN == "h2":
+		return []string{"h2", "http/1.1"}
+	case t.clientALPN == "http/1.1":
+		return []string{"http/1.1"}
+	}
+	return nil // ALPN 없는 클라이언트: 업스트림도 HTTP/1.1
 }
 
 var dialer = &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
@@ -63,25 +80,26 @@ func classified(b []byte) bool { return detect.Classify(b) != detect.NeedMore }
 func isHTTP(p detect.Proto) bool { return p == detect.HTTP1 || p == detect.H2C }
 
 // HandleTLS 는 즉석에서 만든 리프 인증서로 클라이언트의 TLS 핸드셰이크를 종단한 뒤,
-// 복호화된 스트림이 무엇인지 알아냅니다. HTTP 는 해석하고, 그 밖의 것은 실제 서버로
-// 다시 연결해서 평문을 샘플링하며 릴레이합니다. 클라이언트-우선 애플리케이션과
-// 서버-우선 애플리케이션을 모두 처리합니다. 클라이언트가 침묵하면 업스트림을 다이얼하고
-// 어느 쪽이든 먼저 보내는 쪽이 정체를 정하는데, IMAPS 같은 애플리케이션은 서버가 먼저
-// 인사하기 전에는 아무것도 보내지 않기 때문입니다.
+// 복호화된 스트림이 무엇인지 알아냅니다. 핸드셰이크 전에 업스트림과 먼저 TLS 를 맺고, 업스트림이
+// 고른 ALPN 을 클라이언트에게 그대로 돌려줍니다(PRD §8.2). HTTP 는 해석하고, 그 밖의 것은 먼저
+// 맺은 연결로 평문을 샘플링하며 릴레이합니다. 클라이언트-우선 애플리케이션과 서버-우선
+// 애플리케이션을 모두 처리합니다. 클라이언트가 침묵하면 어느 쪽이든 먼저 보내는 쪽이 정체를
+// 정하는데, IMAPS 같은 애플리케이션은 서버가 먼저 인사하기 전에는 아무것도 보내지 않기
+// 때문입니다.
 func HandleTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *policy.Store) {
 	src := client.RemoteAddr().String()
 	pol := store.Load().Pol
-	// 클라이언트가 애플리케이션 전용 ALPN 값만 제안했을 때 설정됩니다. 그중 어느 것을
-	// 쓰는지는 실제 서버만 알 수 있으므로, 클라이언트의 핸드셰이크 도중에 서버에 물어보고
-	// 그 답을 되돌려 줍니다.
-	var mirrored *tls.Conn
+	var primed *primedUpstream
 	var helloSNI string // 자동 통과를 학습할 때의 키(클라이언트가 보낸 SNI 그대로)
 
-	// 양쪽 레그 모두 TLS 하한을 1.0 으로 둡니다. 레거시만 지원하는 클라이언트나 서버를
-	// 깨뜨리지 않고 가로채기 위해서입니다(가용성 우선). 최신 상대는 여전히 1.3 을
-	// 협상합니다.
+	// 클라이언트 레그의 TLS 하한은 1.0 입니다. 레거시만 지원하는 클라이언트를 깨뜨리지 않고
+	// 가로채기 위해서입니다(가용성 우선). 최신 클라이언트는 여전히 1.3 을 협상합니다. 업스트림
+	// 레그의 하한은 정책(upstream_tls.min_version, 기본 1.2)이 정합니다.
 	tconf := &tls.Config{
 		MinVersion: tls.VersionTLS10,
+		// GetConfigForClient 에서 리프 종류를 고를 때 이 설정으로 판정하므로, 돌려주는 설정과 같은 스위트를
+		// 둡니다. 비워 두면 Go 기본값에서 정적 RSA 가 빠져 그런 클라이언트를 "쓸 수 없음"으로 봅니다.
+		CipherSuites: compatSuites,
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			helloSNI = hello.ServerName
 			cn := hello.ServerName
@@ -93,43 +111,30 @@ func HandleTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *polic
 			// 그렇지 않으면 핸드셰이크가 "TLS 1.1 위의 h2" 로 정해져서 HTTP/2 서버가 이를
 			// 거부하고 연결이 깨집니다. 최신 클라이언트는 하한 1.2 와 h2 를 그대로 유지합니다.
 			minVer := uint16(tls.VersionTLS12)
-			protos := filterALPN(hello.SupportedProtos)
+			offer := hello.SupportedProtos
 			if maxClientTLS(hello.SupportedVersions) < tls.VersionTLS12 {
 				minVer = tls.VersionTLS10
-				protos = withoutH2(protos)
+				offer = withoutH2(offer)
 			}
-			// TLS 1.2 를 쓰더라도 h2 에 허용되는 스위트(ECDHE + AEAD)를 하나도 제안하지 않는 레거시
-			// 클라이언트는 CBC·정적 RSA 스위트로 맺게 되는데, HTTP/2 는 그 위에서 쓸 수 없습니다(RFC 7540
-			// §9.2.2, http2 서버가 연결을 거절). 그런 클라이언트에는 h2 를 빼서 HTTP/1.1 로 받습니다.
-			if !h2Capable(hello) {
-				protos = withoutH2(protos)
+			// TLS 1.2 를 쓰더라도 h2 에 허용되는 스위트를 하나도 제안하지 않는 레거시 클라이언트는
+			// CBC 스위트로 맺게 되는데, HTTP/2 는 그 위에서 쓸 수 없습니다(RFC 7540 §9.2.2, http2 서버가
+			// 연결을 거절). 그런 클라이언트에는 h2 를 뺍니다. 업스트림에 제안하는 목록에서도 빼야
+			// 업스트림이 h2 를 고르지 않습니다.
+			if !h2Capable(hello, ca.LeafFor(hello)) {
+				offer = withoutH2(offer)
 			}
-			if len(protos) == 0 && len(hello.SupportedProtos) > 0 {
-				up, certReq, err := dialUpstreamTLS(pol, dst, cn, hello.SupportedProtos)
-				if err != nil {
-					logUpstreamTLSError(src, dst, err)
-					learnIfIncompatible(src, dst, hello.ServerName, err)
-					return nil, err
-				}
-				// 클라이언트 인증서를 요구하는 서버(mTLS)는 프록시가 대신 인증할 수 없습니다. 이 연결은
-				// 끝내고 목적지를 학습해서, 앱이 다시 연결하면 클라이언트가 자기 인증서로 직접 맺게 합니다.
-				if certReq {
-					_ = up.Close()
-					learnServerBypass(src, dst, helloSNI, "upstream requires a client certificate")
-					return nil, errors.New("upstream requires a client certificate")
-				}
-				mirrored = up
-				transparent.Bind(client, up)
-				if np := up.ConnectionState().NegotiatedProtocol; np != "" {
-					protos = []string{np}
-				}
+			primed = primeUpstream(pol, client, src, dst, cn, helloSNI, offer)
+			protos, err := primed.clientProtos(offer)
+			if err != nil {
+				return nil, err
 			}
 			return &tls.Config{
 				MinVersion: minVer,
-				// 레거시 클라이언트도 가로챌 수 있도록 Go 가 기본에서 뺀 스위트까지 허용하고, ECDSA 를 쓸 수
-				// 없는 클라이언트에는 RSA 리프를 줍니다. 선호 순서는 Go 가 정하므로 최신 클라이언트는
-				// 여전히 최신 스위트를 협상합니다. 이 구간은 WireGuard 터널 안입니다.
+				// 레거시 클라이언트도 가로챌 수 있도록 Go 가 기본에서 뺀 스위트까지 허용합니다. 선호 순서는
+				// Go 가 정하므로 최신 클라이언트는 여전히 최신 스위트를 협상합니다. 이 구간은 WireGuard
+				// 터널 안입니다.
 				CipherSuites: compatSuites,
+				// ECDSA 를 쓸 수 없는 레거시 클라이언트에게만 RSA 리프를 줍니다.
 				GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					return ca.CertForHello(cn, h)
 				},
@@ -139,17 +144,18 @@ func HandleTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *polic
 	}
 
 	tconn := tls.Server(client, tconf)
-	if err := tconn.Handshake(); err != nil {
+	err := tconn.Handshake()
+	defer primed.discard() // 아무에게도 넘기지 않은 업스트림은 닫습니다
+	if err != nil {
 		audit.Log("tls", "client handshake failed", "src", src, "dst", dst.String(), "err", err.Error())
 		_ = tconn.Close()
-		if mirrored != nil {
-			_ = mirrored.Close()
-		}
 		// 클라이언트가 프록시 인증서를 거부했습니다. CA 를 신뢰하는 기기라면 인증서 피닝이므로 이
-		// 클라이언트에 한해 목적지를 학습해 다음 연결은 통과시키고, CA 를 아직 신뢰하지 않는 기기라면
-		// 학습하지 않습니다(learnClientBypass 참고).
+		// 피어에 한해 목적지를 학습해 다음 연결은 통과시키고, CA 를 아직 신뢰하지 않는 기기라면
+		// 학습하지 않습니다(learnClientRejection 참고).
 		if alert, ok := certRejection(err); ok {
-			learnClientBypass(src, dst, helloSNI, "client rejected the proxy certificate ("+alert+")")
+			learnClientRejection(src, dst, helloSNI, "client rejected the proxy certificate ("+alert+")")
+		} else if isECHRequired(err) {
+			learnBypass(src, dst, helloSNI, echReason)
 		}
 		return
 	}
@@ -161,11 +167,13 @@ func HandleTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *polic
 	if sni == "" {
 		sni = dst.Addr().String()
 	}
-	tgt := Target{Dst: dst, TLS: true, SNI: sni}
+	tgt := Target{Dst: dst, TLS: true, SNI: sni, upstream: primed, clientALPN: st.NegotiatedProtocol}
 	audit.Log("tls", "intercepted", "src", src, "dst", dst.String(), "sni", sni, "alpn", st.NegotiatedProtocol, "version", tlsVersion(st.Version))
+	// ECH 를 쓰던 클라이언트의 거부는 핸드셰이크가 끝난 뒤에 도착하므로 읽기를 지켜봅니다.
+	watched := &echWatch{Conn: tconn, src: src, dst: dst, sni: helloSNI}
 
 	if st.NegotiatedProtocol == "h2" {
-		Serve(tconn, tgt, true, store)
+		Serve(watched, tgt, true, store)
 		return
 	}
 
@@ -173,66 +181,62 @@ func HandleTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *polic
 	if st.NegotiatedProtocol == "http/1.1" {
 		wait = httpALPNWait
 	}
-	buf, conn := transparent.ReadPrefixUntil(tconn, wait, partialWait, detect.MaxSniff, classified)
+	buf, conn := transparent.ReadPrefixUntil(watched, wait, partialWait, detect.MaxSniff, classified)
 
-	var up *tls.Conn
-	if mirrored != nil {
-		up = mirrored
-	}
 	if len(buf) == 0 {
-		// 침묵하는 클라이언트: 서버를 다이얼하고, 어느 쪽이든 먼저 보내는 쪽이 정하게 합니다.
+		// 침묵하는 클라이언트: 어느 쪽이든 먼저 보내는 쪽이 정하게 합니다.
+		up := primed.live()
 		if up == nil {
-			if up = dialOpaqueUpstream(pol, src, dst, sni, helloSNI, st.NegotiatedProtocol); up == nil {
-				_ = conn.Close()
-				return
-			}
-			transparent.Bind(client, up)
+			_ = conn.Close() // 업스트림을 맺지 못했습니다(사유는 위에서 남겼습니다)
+			return
 		}
-		who, _, _, cc, sc := transparent.FirstSpeaker(conn, up)
+		who, _, sbuf, cc, sc := transparent.FirstSpeaker(conn, up)
 		conn = cc
 		if who == transparent.SpeakerClient {
 			buf, conn = transparent.ReadPrefixUntil(cc, partialWait, partialWait, detect.MaxSniff, classified)
 		}
 		if isHTTP(detect.Classify(buf)) {
-			_ = up.Close()
+			if len(sbuf) > 0 {
+				primed.discard() // 서버가 보낸 바이트를 이미 읽었으므로 이 연결은 HTTP 에 쓸 수 없습니다
+			}
 			ServeSniffed(conn, buf, tgt, store)
 			return
 		}
-		relayOpaqueTLS(conn, sc, src, tgt, up.ConnectionState().NegotiatedProtocol)
+		alpn := up.ConnectionState().NegotiatedProtocol
+		primed.claim()
+		relayOpaqueTLS(conn, sc, src, tgt, alpn)
 		return
 	}
 
 	if isHTTP(detect.Classify(buf)) {
-		if up != nil {
-			_ = up.Close()
-		}
 		ServeSniffed(conn, buf, tgt, store)
 		return
 	}
+	up := primed.claim()
 	if up == nil {
-		if up = dialOpaqueUpstream(pol, src, dst, sni, helloSNI, st.NegotiatedProtocol); up == nil {
-			_ = conn.Close()
-			return
-		}
-		transparent.Bind(client, up)
+		_ = conn.Close()
+		return
 	}
 	relayOpaqueTLS(conn, up, src, tgt, up.ConnectionState().NegotiatedProtocol)
 }
 
-// dialOpaqueUpstream 은 HTTP 가 아닌 TLS 를 중계할 업스트림을 맺습니다. 실패하면 기록하고 nil 을
-// 반환합니다. 서버가 클라이언트 인증서를 요청했다면 이 중계는 서버가 거부할 가능성이 높으므로
-// 목적지를 학습해 다음 연결부터 통과시킵니다.
-func dialOpaqueUpstream(pol *policy.Policy, src string, dst netip.AddrPort, sni, helloSNI, alpn string) *tls.Conn {
-	up, certReq, err := dialUpstreamTLS(pol, dst, sni, alpnList(alpn))
-	if err != nil {
-		logUpstreamTLSError(src, dst, err)
-		learnIfIncompatible(src, dst, helloSNI, err)
-		return nil
+// echWatch 는 핸드셰이크 뒤에 오는 ech_required 경고를 지켜봅니다. ECH 를 쓰는 클라이언트는 서버가
+// ECH 를 받아들이지 않으면, 바깥 이름의 인증서를 확인하고 핸드셰이크를 마친 다음(Finished 뒤) 이
+// 경고를 보내고 끊습니다. 그래서 핸드셰이크 오류만 봐서는 알 수 없습니다.
+type echWatch struct {
+	*tls.Conn
+	src  string
+	dst  netip.AddrPort
+	sni  string // 바깥 ClientHello 의 SNI
+	once sync.Once
+}
+
+func (w *echWatch) Read(p []byte) (int, error) {
+	n, err := w.Conn.Read(p)
+	if err != nil && isECHRequired(err) {
+		w.once.Do(func() { learnBypass(w.src, w.dst, w.sni, echReason) })
 	}
-	if certReq {
-		learnServerBypass(src, dst, helloSNI, "upstream requires a client certificate")
-	}
-	return up
+	return n, err
 }
 
 // logUpstreamTLSError 는 업스트림 TLS 실패를 남깁니다. 인증서 문제는 따로 구분합니다.
@@ -243,13 +247,6 @@ func logUpstreamTLSError(src string, dst netip.AddrPort, err error) {
 		event = "upstream-cert-invalid"
 	}
 	audit.Log("tls", event, "src", src, "dst", dst.String(), "err", err.Error())
-}
-
-func alpnList(p string) []string {
-	if p == "" {
-		return nil
-	}
-	return []string{p}
 }
 
 // dialUpstreamTLS 는 실제 서버와 TLS 를 맺습니다. certReq 는 서버가 클라이언트 인증서를 요청했는지
@@ -345,7 +342,8 @@ func (s *sampleOnce) flush() {
 // 연결 레벨 차단에 사용합니다.
 func WriteBlockedTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, msg string) {
 	tconf := &tls.Config{
-		MinVersion: tls.VersionTLS10,
+		MinVersion:   tls.VersionTLS10,
+		CipherSuites: compatSuites, // 리프 종류를 HandleTLS 와 같게 판정합니다
 		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			cn := hello.ServerName
 			if cn == "" {
@@ -354,7 +352,7 @@ func WriteBlockedTLS(client net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, msg st
 			// HandleTLS 와 같은 이유로 TLS 1.2 를 쓸 수 없는 클라이언트에는 h2 를 제안하지
 			// 않습니다. HTTP/2 서버는 1.2 미만의 h2 를 거부하므로 차단 페이지조차 보이지 않습니다.
 			protos := filterALPN(hello.SupportedProtos)
-			if maxClientTLS(hello.SupportedVersions) < tls.VersionTLS12 || !h2Capable(hello) {
+			if maxClientTLS(hello.SupportedVersions) < tls.VersionTLS12 || !h2Capable(hello, ca.LeafFor(hello)) {
 				protos = withoutH2(protos)
 			}
 			// 레거시 클라이언트에도 차단 응답이 보이도록 HandleTLS 와 같은 리프·스위트를 씁니다.
@@ -445,9 +443,12 @@ func ServeSniffed(conn net.Conn, buf []byte, tgt Target, store *policy.Store) {
 
 // proxyHandler 는 클라이언트 연결 하나를 위한 HTTP 핸들러입니다.
 type proxyHandler struct {
-	proxy *httputil.ReverseProxy
-	tgt   Target
-	store *policy.Store
+	proxy  *httputil.ReverseProxy
+	tgt    Target
+	store  *policy.Store
+	scheme string
+	// websocket 은 HTTP/2 Extended CONNECT 로 온 WebSocket 의 감사 transport 입니다.
+	websocket http.RoundTripper
 }
 
 // clientHeaderKey 는 클라이언트가 보낸 원래 요청 헤더를 요청 컨텍스트에 담는 키입니다. 감사
@@ -456,6 +457,10 @@ type proxyHandler struct {
 type clientHeaderKey struct{}
 
 func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if isExtendedConnect(r) {
+		h.serveExtendedConnect(w, r)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		h.serveConnect(w, r)
 		return
@@ -534,8 +539,17 @@ func (h *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request) {
 
 func (h *proxyHandler) dialUpstream(ctx context.Context) (net.Conn, error) {
 	if h.tgt.TLS {
+		if c, err, ok := h.tgt.upstream.take(); ok {
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		}
 		up, _, err := dialUpstreamTLS(h.store.Load().Pol, h.tgt.Dst, h.tgt.SNI, nil)
-		return up, err
+		if err != nil {
+			return nil, err
+		}
+		return up, nil
 	}
 	return dialer.DialContext(ctx, "tcp", h.tgt.Dst.String())
 }
@@ -553,17 +567,19 @@ type h2cRoundTripper struct {
 }
 
 func (t *h2cRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.ProtoMajor != 2 {
-		return t.h1.RoundTrip(req)
-	}
-	t.once.Do(func() {
-		t.h2c = probeH2C(req.Context(), t.dst)
-		audit.Log("http", "upstream-h2c-probe", "src", req.RemoteAddr, "dst", t.dst, "h2c", t.h2c)
-	})
-	if t.h2c {
+	if req.ProtoMajor == 2 && t.supportsH2C(req.Context(), req.RemoteAddr) {
 		return t.h2.RoundTrip(req)
 	}
 	return t.h1.RoundTrip(req)
+}
+
+// supportsH2C 는 업스트림이 평문 HTTP/2 를 쓰는지 알려 줍니다(처음 한 번 probe).
+func (t *h2cRoundTripper) supportsH2C(ctx context.Context, src string) bool {
+	t.once.Do(func() {
+		t.h2c = probeH2C(ctx, t.dst)
+		audit.Log("http", "upstream-h2c-probe", "src", src, "dst", t.dst, "h2c", t.h2c)
+	})
+	return t.h2c
 }
 
 // probeH2C 는 일회용 연결로 HTTP/2 preface 와 빈 SETTINGS 프레임을 보내고, 서버가
@@ -597,7 +613,10 @@ func newProxyHandler(tgt Target, store *policy.Store) http.Handler {
 	var certRequested atomic.Bool
 
 	base := &http.Transport{
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2: true,
+		// 압축 협상과 해제는 클라이언트와 서버의 몫입니다. 켜 두면 transport 가 Accept-Encoding 을
+		// 더하고 몰래 풀어, 원본 인코딩이 전달되지 않습니다.
+		DisableCompression:  true,
 		MaxIdleConns:        64,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second,
@@ -609,29 +628,45 @@ func newProxyHandler(tgt Target, store *policy.Store) http.Handler {
 	}
 	var rt http.RoundTripper = base
 	sni := ""
+	ws := &websocketUpstream{tgt: tgt, store: store}
 	if tgt.TLS {
 		// 업스트림 TLS 핸드셰이크는 handshakeUpstream 으로 직접 맺습니다(레거시 서버 재시도를 위해). 돌려준 *tls.Conn 이
 		// ALPN 으로 h2 를 협상했으면 Transport 가 HTTP/2 를 그대로 씁니다(ForceAttemptHTTP2). 정책은
 		// 연결을 맺을 때마다 다시 읽으므로 리로드한 신뢰 설정이 새 업스트림 연결에 바로 반영됩니다.
+		// 첫 연결은 클라이언트 핸드셰이크 전에 맺은 것을 그대로 씁니다(두 번 다이얼하지 않음). 그때
+		// 실패했으면 그 오류를 첫 요청에 돌려주어, 정책 판정과 오류 페이지가 평소처럼 동작하게 합니다.
 		base.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if c, err, ok := tgt.upstream.take(); ok {
+				if err != nil {
+					return nil, err
+				}
+				return c, nil
+			}
 			ctx, cancel := context.WithTimeout(ctx, upstreamTLSTimeout)
 			defer cancel()
-			return handshakeUpstream(ctx, store.Load().Pol, tgt.Dst, tgt.SNI, []string{"h2", "http/1.1"},
+			c, err := handshakeUpstream(ctx, store.Load().Pol, tgt.Dst, tgt.SNI, tgt.upstreamALPN(),
 				func() { certRequested.Store(true) })
+			if err != nil {
+				return nil, err // 타입이 있는 nil 을 net.Conn 으로 돌려주지 않습니다
+			}
+			return c, nil
 		}
 		sni = tgt.SNI
 	} else {
-		rt = &h2cRoundTripper{
+		cleartext := &h2cRoundTripper{
 			h1:  base,
 			dst: tgt.Dst.String(),
 			h2: &http2.Transport{
-				AllowHTTP:       true,
-				IdleConnTimeout: 90 * time.Second,
+				AllowHTTP:          true,
+				DisableCompression: true,
+				IdleConnTimeout:    90 * time.Second,
 				DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
 					return dialer.DialContext(ctx, "tcp", tgt.Dst.String())
 				},
 			},
 		}
+		rt = cleartext
+		ws.h2c = func(ctx context.Context) bool { return cleartext.supportsH2C(ctx, "") }
 	}
 
 	rp := &httputil.ReverseProxy{
@@ -654,7 +689,7 @@ func newProxyHandler(tgt Target, store *policy.Store) http.Handler {
 			// 클라이언트 인증서를 요구하는 서버(mTLS)는 프록시가 대신 인증할 수 없습니다. 목적지를 학습해서
 			// 앱이 다시 연결하면 통과시킵니다.
 			if tgt.TLS && certRequested.Load() && isRemoteTLSAlert(err) {
-				learnServerBypass(r.RemoteAddr, tgt.Dst, tgt.SNI, "upstream requires a client certificate")
+				learnBypass(r.RemoteAddr, tgt.Dst, tgt.SNI, "upstream requires a client certificate")
 			}
 			if tgt.TLS {
 				learnIfIncompatible(r.RemoteAddr, tgt.Dst, tgt.SNI, err)
@@ -662,31 +697,39 @@ func newProxyHandler(tgt Target, store *policy.Store) http.Handler {
 			WriteUpstreamError(w, r, "http", tgt.Dst.String(), err)
 		},
 	}
-	return &proxyHandler{proxy: rp, tgt: tgt, store: store}
+	return &proxyHandler{proxy: rp, tgt: tgt, store: store, scheme: scheme,
+		websocket: &auditRT{base: ws, store: store, proto: "http", scheme: scheme, dst: tgt.Dst.String(), sni: sni}}
 }
 
 // forwardingHeaders 는 ReverseProxy 의 Rewrite 경로가 지우는, 클라이언트가 보낸 전달 헤더입니다.
 var forwardingHeaders = []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"}
 
-// maxClientTLS 는 클라이언트가 제안한 가장 높은 TLS 버전을 반환합니다(없으면 0).
 // h2Capable 은 클라이언트가 HTTP/2 에 허용되는 조건으로 TLS 를 맺을 수 있는지 알려 줍니다. TLS 1.3 을
-// 지원하거나, TLS 1.2 에서 ECDHE + AEAD 스위트를 하나라도 제안해야 합니다. 프록시(Go)는 제안된 것 중
+// 지원하거나, TLS 1.2 에서 이번에 줄 리프(leaf)의 키 종류와 맞는 ECDHE + AEAD 스위트를 하나라도 제안해야
+// 합니다. 다른 키 종류의 AEAD 스위트는 쓸 수 없어 CBC 로 맺어지기 때문입니다. 프록시(Go)는 제안된 것 중
 // 이런 스위트를 우선 고르므로, 하나라도 있으면 h2 금지 스위트로 맺어질 일이 없습니다.
-func h2Capable(hello *tls.ClientHelloInfo) bool {
+func h2Capable(hello *tls.ClientHelloInfo, leaf tlsmitm.LeafType) bool {
 	if maxClientTLS(hello.SupportedVersions) >= tls.VersionTLS13 {
 		return true
 	}
 	for _, id := range hello.CipherSuites {
 		switch id {
-		case tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
-			return true
+		case tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:
+			if leaf == tlsmitm.LeafECDSA {
+				return true
+			}
+		case tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+			if leaf == tlsmitm.LeafRSA {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+// maxClientTLS 는 클라이언트가 제안한 가장 높은 TLS 버전을 반환합니다(없으면 0).
 func maxClientTLS(versions []uint16) uint16 {
 	var max uint16
 	for _, v := range versions {

@@ -34,13 +34,22 @@ const (
 	comStmtExecute = 0x17
 
 	clientCompress        = 0x00000020
+	clientProtocol41      = 0x00000200
 	clientSSL             = 0x00000800
+	clientSecureConn      = 0x00008000
 	clientZstd            = 0x04000000
 	clientQueryAttributes = 0x08000000
 
 	// paramCountAvailable 은 명시적인 파라미터 개수를 알리는 COM_STMT_EXECUTE
 	// 플래그입니다(PARAMETER_COUNT_AVAILABLE).
 	paramCountAvailable = 0x08
+
+	// clientHelloTimeout 은 SSLRequest 뒤의 ClientHello 를 미리 읽는 시간을 제한합니다.
+	clientHelloTimeout = 10 * time.Second
+	// upstreamTLSTimeout 은 서버와 맺는 TLS 핸드셰이크의 시간을 제한합니다.
+	upstreamTLSTimeout = 15 * time.Second
+	// erUnknownError 는 프록시가 사유를 알리는 ERR 패킷의 오류 코드입니다(ER_UNKNOWN_ERROR).
+	erUnknownError = 1105
 )
 
 // RejectConn 은 초기 핸드셰이크 대신 ERR 패킷(seq 0)을 보낸 뒤 연결을 닫는 방식으로
@@ -73,6 +82,7 @@ func Handle(client, server net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *
 	}
 	serverCaps := greetingCaps(greet)
 	serverVersion := greetingVersion(greet)
+	serverPlugin := greetingAuthPlugin(greet)
 	if err := writePacket(client, seq, stripCapabilities(greet, clientCompress|clientZstd)); err != nil {
 		return
 	}
@@ -93,10 +103,43 @@ func Handle(client, server net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *
 			if err := writePacket(server, seq, hs); err != nil {
 				return
 			}
-			ctls := tls.Server(client, &tls.Config{
+			// 프록시가 TLS 를 시작하기 전에 통과시킬지 정합니다. MySQL 클라이언트는 이 연결의 greeting 에 든
+			// scramble 로 인증하므로, 프록시가 서버 연결에서 TLS 를 시도한 뒤에는 통과로 되돌릴 수 없습니다(다시
+			// 연결하면 scramble 이 달라집니다). 차단 규칙이 걸릴 수 있는 서버는 통과시키지 않습니다. 통과시키면 그
+			// 서버에서 규칙이 적용되지 않고, 클라이언트는 TLS 설정만 바꿔 정책을 피할 수 있게 됩니다.
+			_ = client.SetReadDeadline(time.Time{})
+			hello, peeked := transparent.PeekHello(client, clientHelloTimeout)
+			pol := store.Load().Pol
+			floor := pol.UpstreamMinVersion()
+			ruled := pol.MySQLRulesMayMatch(dst)
+			// 프록시의 리프(ECDSA, 쓸 수 없으면 RSA) 중 어느 것도 쓸 수 없는 클라이언트와는 TLS 를 맺을 수
+			// 없습니다.
+			if !ruled && !ca.ClientSupportsLeaf(hello) {
+				passTLS(peeked, server, src, dst, "the client cannot use the proxy certificate")
+				return
+			}
+			// 프록시의 업스트림 TLS 조건(upstream_tls.min_version, 기본 1.2)을 맞출 수 없는 서버(TLS 1.0·1.1 전용)는
+			// 별도 연결로 미리 확인해 두고 통과시킵니다(PRD §8.3, G4). 서버와 클라이언트가 직접 TLS 를 맺습니다.
+			if !ruled {
+				if v, reason := upstreamTLSVerdict(dst, floor); v == tlsIncompatible {
+					passTLS(peeked, server, src, dst, "the server does not support TLS "+versionName(floor)+" or later ("+reason+")")
+					return
+				}
+			}
+
+			// 서버와 먼저 TLS 를 맺습니다. 실패해도 클라이언트와는 TLS 를 마치고 사유를 담은 ERR 로 알립니다. 그 전에
+			// 끊으면 클라이언트에는 원인을 알 수 없는 연결 끊김만 보입니다.
+			stls := tls.Client(server, upstreamTLSConfig(src, dst, pol.MySQLUpstreamRoots(), floor))
+			_ = server.SetDeadline(time.Now().Add(upstreamTLSTimeout))
+			upErr := stls.Handshake()
+			_ = server.SetDeadline(time.Time{})
+			if upErr != nil && tlsmitm.Incompatible(upErr) {
+				rememberVerdict(dst, floor, tlsIncompatible, upErr.Error())
+			}
+			ctls := tls.Server(peeked, &tls.Config{
 				MinVersion: tls.VersionTLS10, // 가용성: 레거시 클라이언트도 가로챔
-				// 구형 클라이언트(yaSSL 기반 MySQL 5.x 등)는 RSA 인증서와 Go 가 기본에서 뺀 스위트만 쓰기도
-				// 합니다. HTTPS 와 같은 방식으로 리프와 스위트를 고르며, 최신 클라이언트는 영향이 없습니다.
+				// 구형 클라이언트는 Go 가 기본에서 뺀 스위트만 쓰기도 합니다. HTTPS 와 같은 스위트를 허용하며,
+				// 최신 클라이언트는 영향이 없습니다.
 				CipherSuites: tlsmitm.CompatCipherSuites(),
 				GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					name := h.ServerName
@@ -110,9 +153,8 @@ func Handle(client, server net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *
 				audit.Log("mysql", "client TLS failed", "src", src, "dst", dst.String(), "err", err.Error())
 				return
 			}
-			stls := tls.Client(server, upstreamTLSConfig(src, dst, store.Load().Pol.MySQLUpstreamRoots()))
-			if err := stls.Handshake(); err != nil {
-				audit.Log("mysql", "upstream TLS failed", "src", src, "dst", dst.String(), "err", err.Error())
+			if upErr != nil {
+				refuseUpstreamTLS(ctls, src, dst, upErr, ruled, floor)
 				return
 			}
 			client, server = ctls, stls
@@ -125,34 +167,45 @@ func Handle(client, server net.Conn, dst netip.AddrPort, ca *tlsmitm.CA, store *
 		}
 	}
 
-	user, db := parseHandshakeResponse(hs)
+	user, db, plugin := parseHandshakeResponse(hs)
+	if plugin == "" {
+		plugin = serverPlugin // 클라이언트가 이름을 보내지 않으면 서버가 알린 방식을 씁니다
+	}
 	if err := writePacket(server, seq, hs); err != nil {
 		return
 	}
 	audit.Log("mysql", "connect", "src", src, "dst", dst.String(), "serverVersion", serverVersion,
-		"user", user, "db", db, "tls", usingTLS)
-	queryAttrs := serverCaps&handshakeCaps(hs)&clientQueryAttributes != 0
+		"user", user, "db", db, "tls", usingTLS, "auth_plugin", plugin, "server_auth_plugin", serverPlugin)
+	caps := serverCaps & handshakeCaps(hs)
+	queryAttrs := caps&clientQueryAttributes != 0
 
 	// 3) (여러 번 왕복할 수도 있는) 인증 단계를 릴레이합니다.
-	if !relayAuth(client, server) {
-		audit.Log("mysql", "auth failed or closed", "src", src, "dst", dst.String(), "user", user)
+	ok, switched := relayAuth(client, server)
+	if switched != "" {
+		plugin = switched // 서버가 AuthSwitchRequest 로 바꾼 방식
+	}
+	if !ok {
+		audit.Log("mysql", "auth failed or closed", "src", src, "dst", dst.String(), "user", user, "db", db,
+			"tls", usingTLS, "auth_plugin", plugin)
 		return
 	}
-	audit.Log("mysql", "authenticated", "src", src, "dst", dst.String(), "user", user, "db", db)
+	audit.Log("mysql", "authenticated", "src", src, "dst", dst.String(), "user", user, "db", db,
+		"tls", usingTLS, "auth_plugin", plugin)
 
 	// 4) 명령 단계.
-	commandLoop(client, server, src, dst, user, store, queryAttrs)
+	commandLoop(client, server, src, dst, user, store, queryAttrs, newResultTracker(caps))
 }
 
 // upstreamTLSConfig 는 서버 레그용 TLS 설정을 만듭니다. 호스트 이름은 검증할 수
 // 없습니다. MySQL 은 와이어에 호스트 이름이 없고, 프록시는 IP 만 아는데 자동 생성된
 // 서버 인증서에는 IP 가 들어 있지 않기 때문입니다. roots 가 설정되어 있으면 체인이
 // 그것으로 검증되어야 하고, 없으면 인증서를 감사 로그에 기록합니다. 이는 기본
-// PREFERRED 모드의 클라이언트가 그 인증서에 주었을 신뢰와 같은 수준입니다.
-func upstreamTLSConfig(src string, dst netip.AddrPort, roots *x509.CertPool) *tls.Config {
+// PREFERRED 모드의 클라이언트가 그 인증서에 주었을 신뢰와 같은 수준입니다. minVersion 은 HTTPS
+// 업스트림과 같은 버전 하한(upstream_tls.min_version)입니다.
+func upstreamTLSConfig(src string, dst netip.AddrPort, roots *x509.CertPool, minVersion uint16) *tls.Config {
 	return &tls.Config{
 		InsecureSkipVerify: true, // 아래의 VerifyConnection 으로 대체됨
-		MinVersion:         tls.VersionTLS10,
+		MinVersion:         minVersion,
 		// MySQL 은 SSLRequest 뒤에 TLS 를 맺으므로 HTTPS 처럼 실패 후 다시 연결해 재시도할 수 없습니다.
 		// 그래서 레거시 스위트까지 처음부터 허용합니다. Go 클라이언트는 자기 선호 순서(ECDHE·AEAD 우선)로
 		// 제안하므로 최신 서버는 최신 스위트를 고르고, 레거시만 지원하는 서버만 레거시를 씁니다.
@@ -181,38 +234,40 @@ func upstreamTLSConfig(src string, dst netip.AddrPort, roots *x509.CertPool) *tl
 // relayAuth 는 서버가 OK(0x00)나 ERR(0xff)로 끝낼 때까지 인증 패킷을 양방향으로
 // 전달합니다. AuthSwitchRequest(0xfe)와 AuthMoreData(0x01)를 이해하며,
 // caching_sha2_password 의 fast-auth(0x01 0x03)와 full-auth(공개키 교환) 시퀀스도
-// 포함합니다.
-func relayAuth(client, server net.Conn) bool {
+// 포함합니다. switched 는 AuthSwitchRequest 로 바뀐 플러그인입니다(없으면 ""). 인증 데이터는 해석하지도
+// 기록하지도 않습니다.
+func relayAuth(client, server net.Conn) (ok bool, switched string) {
 	for {
 		seq, pkt, err := readPacket(server)
 		if err != nil {
-			return false
+			return false, switched
 		}
 		if err := writePacket(client, seq, pkt); err != nil {
-			return false
+			return false, switched
 		}
 		if len(pkt) == 0 {
 			continue
 		}
 		switch pkt[0] {
 		case 0x00: // OK: 인증 성공
-			return true
+			return true, switched
 		case 0xff: // ERR
-			return false
+			return false, switched
 		case 0x01: // AuthMoreData
 			if len(pkt) >= 2 && pkt[1] == 0x03 {
 				continue // fast-auth 성공; 다음 서버 패킷이 OK
 			}
 			// full auth: 클라이언트가 데이터를 더 보내야 함(키 요청 / 암호화된 비밀번호)
 			if !relayOneFromClient(client, server) {
-				return false
+				return false, switched
 			}
 		case 0xfe: // AuthSwitchRequest
+			switched = authSwitchPlugin(pkt)
 			if !relayOneFromClient(client, server) {
-				return false
+				return false, switched
 			}
 		default:
-			return true
+			return true, switched
 		}
 	}
 }
@@ -426,7 +481,8 @@ func queryAttrsLen(b []byte) (int, bool) {
 // 서버 응답은 백그라운드 복사기로 릴레이합니다. MySQL 클라이언트는 엄격한
 // 요청/응답 방식이므로, 전달하지 않은 쿼리에 차단용 ERR 패킷을 주입해도 실제 응답과
 // 경합하는 일이 없습니다.
-func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user string, store *policy.Store, queryAttrs bool) {
+func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user string, store *policy.Store, queryAttrs bool, results *resultTracker) {
+	var queryID uint64 // 쿼리 레코드와 결과 레코드를 잇는, 연결 안의 일련번호
 	var wmu sync.Mutex
 	writeClient := func(seq byte, p []byte) error {
 		wmu.Lock()
@@ -456,6 +512,11 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 				localInfile.Store(true)
 			}
 			stmts.observeServer(pkt)
+			// 클라이언트에게 넘기기 전에 봅니다. 넘긴 뒤라면 클라이언트의 다음 명령이 추적 대상을 바꾼
+			// 다음에 이 응답의 마지막 패킷을 해석하게 될 수 있습니다.
+			if res := results.observe(pkt); res != nil {
+				logResult(store.Load().Pol, src, dst, res)
+			}
 			if writeClient(seq, pkt) != nil {
 				return
 			}
@@ -498,6 +559,9 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 		assembled := false // pkt 가 여러 패킷을 모은 명령 전체인지
 		switch cmd {
 		case comQuery, comStmtPrepare:
+			// 상한을 넘는 쿼리는 모으는 도중에 서버로 흘려보내므로, 그 전에 결과 추적을 시작합니다.
+			queryID++
+			results.begin(queryID, cmd, user)
 			// 정책은 쿼리 전체에 적용해야 합니다. 16 MiB 가 넘는 쿼리는 이어지는 패킷까지 모읍니다.
 			// 첫 패킷만 보면 패딩 뒤에 둔 문장이 차단도 감사도 없이 서버에 닿습니다.
 			full, lastSeq, inspected, err := assembleQuery(client, server, pkt, seq, pol.MySQLMaxQueryBytes())
@@ -510,7 +574,7 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 				// 틈을 볼 수 있게 합니다. ERR 로 끊지 않습니다. 서버라면 받아들였을 수 있는 쿼리를
 				// 프록시가 깨뜨리면 안 됩니다.
 				audit.Log("mysql", "query", "src", src, "dst", dst.String(), "user", user, "blocked", false,
-					"inspected", false, "cmd", commandName(cmd),
+					"inspected", false, "cmd", commandName(cmd), "query_id", queryID,
 					"reason", "larger than mysql.maxQueryBytes", "maxQueryBytes", pol.MySQLMaxQueryBytes())
 				if cmd == comStmtPrepare {
 					stmts.markPending()
@@ -523,8 +587,9 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 			verdict := pol.EvalMySQL(dst, user, q)
 			if verdict.Block {
 				// 긴 쿼리는 앞부분만 남으므로 걸린 규칙과 걸린 부분, 전체 크기를 함께 남깁니다.
+				results.clear() // 서버에 보내지 않습니다
 				audit.Log("mysql", "query", append([]any{"src", src, "dst", dst.String(), "user", user,
-					"blocked", true, "sql", logSQL(pol, q, 800), "sqlBytes", len(q),
+					"blocked", true, "sql", logSQL(pol, q, 800), "query_id", queryID, "sqlBytes", len(q),
 					"pattern", verdict.Pattern, "match", logSQL(pol, verdict.Match, 200)}, verdict.LogKV()...)...)
 				// 1148 ER_NOT_ALLOWED_COMMAND, SQLSTATE 42000. 제대로 된 ERR 패킷을 돌려주면
 				// DataGrip 같은 클라이언트가 깔끔한 메시지와 함께 연결을 유지합니다. 응답의 시퀀스는
@@ -535,18 +600,20 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 			// 전송 중 쿼리 재작성(변조): 재작성한 텍스트를 전달합니다.
 			if nq := pol.RewriteMySQLQuery(q); nq != q {
 				audit.Log("mysql", "query", append([]any{"src", src, "dst", dst.String(), "user", user, "blocked", false,
-					"rewritten", true, "sql", logSQL(pol, nq, 800), "origSql", logSQL(pol, q, 400)}, verdict.LogKV()...)...)
+					"rewritten", true, "sql", logSQL(pol, nq, 800), "query_id", queryID, "origSql", logSQL(pol, q, 400)}, verdict.LogKV()...)...)
 				pkt = append(append([]byte{}, head...), nq...)
 			} else {
 				audit.Log("mysql", "query", append([]any{"src", src, "dst", dst.String(), "user", user,
-					"blocked", false, "sql", logSQL(pol, q, 800)}, verdict.LogKV()...)...)
+					"blocked", false, "sql", logSQL(pol, q, 800), "query_id", queryID}, verdict.LogKV()...)...)
 			}
 			if cmd == comStmtPrepare {
 				stmts.markPending()
 			}
 		case comStmtExecute:
+			queryID++
+			results.begin(queryID, cmd, user)
 			id, params, ok := stmts.decodeExecute(pkt, queryAttrs)
-			kv := []any{"src", src, "dst", dst.String(), "user", user, "stmtId", id}
+			kv := []any{"src", src, "dst", dst.String(), "user", user, "stmtId", id, "query_id", queryID}
 			if ok {
 				kv = append(kv, "params", truncateParams(params))
 			} else {
@@ -557,11 +624,18 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 			audit.Log("mysql", "quit", "src", src, "dst", dst.String(), "user", user)
 			_ = writePacket(server, seq, pkt)
 			return
+		case comStmtFetch:
+			queryID++
+			results.begin(queryID, cmd, user)
+			audit.Log("mysql", "command", "src", src, "dst", dst.String(), "user", user, "cmd", commandName(cmd),
+				"query_id", queryID)
 		case comInitDB:
+			results.clear()
 			// 스키마 전환(USE db, DataGrip 의 스키마 선택)은 어느 DB 를 쓰는지 바꾸므로 이름을 남깁니다.
 			audit.Log("mysql", "command", "src", src, "dst", dst.String(), "user", user, "cmd", commandName(cmd),
 				"db", truncate(string(pkt[1:]), 256))
 		case comChangeUser:
+			results.clear()
 			// 같은 연결에서 다른 계정으로 다시 인증합니다. 뒤따르는 인증 교환은 시퀀스 규칙이 그대로
 			// 넘기고, 이후의 감사 레코드는 새 계정에 귀속시킵니다.
 			newUser := cString(pkt[1:])
@@ -569,6 +643,10 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 				"newUser", newUser)
 			user = newUser
 		default:
+			// 응답이 없는 명령(STMT_CLOSE, SEND_LONG_DATA)은 진행 중인 추적을 건드리지 않습니다.
+			if cmd != comStmtClose && cmd != comStmtSendLongData {
+				results.clear()
+			}
 			audit.Log("mysql", "command", "src", src, "dst", dst.String(), "user", user, "cmd", commandName(cmd))
 		}
 		// 이 쿼리의 응답에 대해 LOCAL INFILE 탐지를 준비(arm)합니다.
@@ -586,6 +664,31 @@ func commandLoop(client, server net.Conn, src string, dst netip.AddrPort, user s
 			return
 		}
 	}
+}
+
+// logResult 는 쿼리 결과를 남깁니다. query_id 로 쿼리 레코드와 이어집니다. 서버의 오류 메시지는 쿼리의
+// 일부를 되풀이하기도 하므로 자격증명을 가립니다.
+func logResult(pol *policy.Policy, src string, dst netip.AddrPort, r *queryResult) {
+	kv := []any{"src", src, "dst", dst.String(), "user", r.user, "query_id", r.id, "cmd", commandName(r.cmd)}
+	if r.isError {
+		kv = append(kv, "status", "error", "error_code", r.errCode, "sqlstate", r.sqlState,
+			"error", logSQL(pol, r.errMessage, 300))
+	} else {
+		kv = append(kv, "status", "ok")
+	}
+	if r.hasRows {
+		kv = append(kv, "rows", r.rows)
+	}
+	if r.hasOK {
+		kv = append(kv, "affected_rows", r.affected)
+	}
+	if r.results > 1 {
+		kv = append(kv, "result_sets", r.results)
+	}
+	if r.cursor {
+		kv = append(kv, "cursor", true)
+	}
+	audit.Log("mysql", "query-result", append(kv, "duration_ms", r.elapsed.Milliseconds())...)
 }
 
 // logSQL 은 로그에 남길 쿼리 앞부분을 자격증명을 가린 뒤 n 바이트로 자릅니다. 마스킹은 남길 길이보다
@@ -677,16 +780,16 @@ func handshakeCaps(hs []byte) uint32 {
 }
 
 // parseHandshakeResponse 는 HandshakeResponse41 패킷에서 사용자 이름과 (있다면)
-// 기본 스키마를 추출합니다.
-func parseHandshakeResponse(hs []byte) (user, db string) {
+// 기본 스키마, 인증 플러그인 이름을 추출합니다.
+func parseHandshakeResponse(hs []byte) (user, db, plugin string) {
 	if len(hs) < 33 {
-		return "", ""
+		return "", "", ""
 	}
 	caps := uint32(hs[0]) | uint32(hs[1])<<8 | uint32(hs[2])<<16 | uint32(hs[3])<<24
 	rest := hs[32:] // caps(4)+maxPacket(4)+charset(1)+reserved(23) 건너뜀
 	i := bytes.IndexByte(rest, 0)
 	if i < 0 {
-		return "", ""
+		return "", "", ""
 	}
 	user = string(rest[:i])
 	rest = rest[i+1:]
@@ -701,16 +804,16 @@ func parseHandshakeResponse(hs []byte) (user, db string) {
 		// 검사를 통과하는 일이 없습니다(그러면 슬라이싱에서 panic).
 		n, adv := readLenEnc(rest)
 		if adv == 0 || n > uint64(len(rest)-adv) {
-			return user, ""
+			return user, "", ""
 		}
 		rest = rest[adv+int(n):]
 	} else if caps&capSecureConn != 0 {
 		if len(rest) < 1 {
-			return user, ""
+			return user, "", ""
 		}
 		n := int(rest[0])
 		if 1+n > len(rest) {
-			return user, ""
+			return user, "", ""
 		}
 		rest = rest[1+n:]
 	} else {
@@ -719,11 +822,17 @@ func parseHandshakeResponse(hs []byte) (user, db string) {
 		}
 	}
 	if caps&capConnectWithDB != 0 {
-		if j := bytes.IndexByte(rest, 0); j >= 0 {
-			db = string(rest[:j])
+		j := bytes.IndexByte(rest, 0)
+		if j < 0 {
+			return user, "", ""
 		}
+		db = string(rest[:j])
+		rest = rest[j+1:]
 	}
-	return user, db
+	if caps&clientPluginAuth != 0 {
+		plugin = truncate(cString(rest), maxPluginName)
+	}
+	return user, db, plugin
 }
 
 func readLenEnc(b []byte) (val uint64, advance int) {

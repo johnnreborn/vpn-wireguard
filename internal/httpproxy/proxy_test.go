@@ -368,7 +368,7 @@ func gzipServer(t *testing.T, body string) *httptest.Server {
 	return up
 }
 
-// 브라우저의 Accept-Encoding 때문에 본문이 변조나 감사에서 가려져서는 안 됩니다.
+// 압축 본문은 원본 인코딩으로 전달하면서도, 변조 규칙과 감사는 평문을 봅니다(PRD §9.1).
 func TestCompressedResponseIsModifiedAndLoggedAsPlaintext(t *testing.T) {
 	logs := captureAudit(t)
 	up := gzipServer(t, "<html>foo marker plaintext</html>")
@@ -389,12 +389,16 @@ func TestCompressedResponseIsModifiedAndLoggedAsPlaintext(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if string(body) != "<html>bar marker plaintext</html>" {
-		t.Fatalf("body=%q ce=%q", body, resp.Header.Get("Content-Encoding"))
+	raw, _ := io.ReadAll(resp.Body)
+	if ce := resp.Header.Get("Content-Encoding"); ce != "gzip" {
+		t.Fatalf("the original encoding must be kept: %q", ce)
 	}
-	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
-		t.Fatalf("client got an encoded body: %q", ce)
+	if resp.ContentLength != int64(len(raw)) {
+		t.Fatalf("Content-Length %d, body %d", resp.ContentLength, len(raw))
+	}
+	body, err := decodeAll("gzip", raw, modBodyCap)
+	if err != nil || string(body) != "<html>bar marker plaintext</html>" {
+		t.Fatalf("body=%q err=%v", body, err)
 	}
 	waitLog(t, logs, "bar marker plaintext")
 }
@@ -940,21 +944,56 @@ func TestUnlistedMethodOverTLSIsInterpreted(t *testing.T) {
 	}
 }
 
-// 호스트 규칙은 Host 헤더뿐 아니라 TLS 서버 이름에도 적용됩니다.
-func TestHostRuleAppliesToSNI(t *testing.T) {
-	ap := upstreamTLS(t, nil, func(c *tls.Conn) { io.Copy(io.Discard, c) })
-	cfg := policytest.Config(policytest.Deny("http", config.Match{Host: policytest.L("svc.test")}))
-	h := startTLSProxy(t, ap, cfg)
-	c := h.dial(t)
-	io.WriteString(c, "GET / HTTP/1.1\r\nHost: innocent.test\r\nConnection: close\r\n\r\n")
-	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: "GET"})
-	if err != nil {
-		t.Fatal(err)
+// HTTP 규칙은 Host 기준입니다. SNI 와 Host 가 다르면 경고를 남기고, 옵션을 켜면 차단합니다(PRD §6.3).
+func TestHTTPRulesFollowHostAndDomainFrontingIsFlagged(t *testing.T) {
+	ap := upstreamTLS(t, nil, func(c *tls.Conn) {
+		br := bufio.NewReader(c)
+		if _, err := http.ReadRequest(br); err == nil {
+			io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+		}
+	})
+	get := func(h *tlsHarness, host string) int {
+		c := h.dial(t) // SNI 는 svc.test
+		io.WriteString(c, "GET / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: "GET"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 403 {
-		t.Fatalf("status=%d", resp.StatusCode)
+	rules := func() *config.Config {
+		return policytest.Config(
+			policytest.Deny("http", config.Match{Host: policytest.L("svc.test")}),
+			policytest.Deny("http", config.Match{Host: policytest.L("blocked.test")}))
 	}
+
+	logs := captureAudit(t)
+	h := startTLSProxy(t, ap, rules())
+	if got := get(h, "innocent.test"); got != 200 {
+		t.Fatalf("a rule for the SNI must not apply to another Host: %d", got)
+	}
+	waitLog(t, logs, `"event":"domain-fronting"`)
+	waitLog(t, logs, `"sni":"svc.test"`)
+	if got := get(h, "blocked.test"); got != 403 {
+		t.Fatalf("the Host rule must apply: %d", got)
+	}
+	// 같은 이름(대소문자·끝의 점·포트만 다름)과 IP 리터럴 Host 는 불일치가 아닙니다.
+	before := strings.Count(logs.String(), `"event":"domain-fronting"`)
+	for _, host := range []string{"SVC.test.:443", "192.0.2.1"} {
+		get(h, host)
+	}
+	if after := strings.Count(logs.String(), `"event":"domain-fronting"`); after != before {
+		t.Fatalf("false domain-fronting warning:\n%s", logs.String())
+	}
+
+	cfg := rules()
+	cfg.HTTP.BlockDomainFronting = true
+	h = startTLSProxy(t, ap, cfg)
+	if got := get(h, "innocent.test"); got != 403 {
+		t.Fatalf("block_domain_fronting: %d", got)
+	}
+	waitLog(t, logs, `"rule_id":"builtin:domain-fronting"`)
 }
 
 func TestWriteBlockedTLS(t *testing.T) {

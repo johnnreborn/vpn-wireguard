@@ -251,6 +251,8 @@ func commandName(c byte) string {
 		return "COM_STMT_CLOSE"
 	case 0x1a:
 		return "COM_STMT_RESET"
+	case comStmtFetch:
+		return "COM_STMT_FETCH"
 	case 0x1f:
 		return "COM_RESET_CONNECTION"
 	default:

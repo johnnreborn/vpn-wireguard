@@ -18,6 +18,10 @@ import (
 	"time"
 
 	"vpnproxy/internal/config"
+	"vpnproxy/internal/policy"
+	"vpnproxy/internal/policy/policytest"
+	"vpnproxy/internal/tlsmitm"
+	"vpnproxy/internal/transparent"
 )
 
 // rsaServer 는 RSA 인증서를 쓰는 업스트림을 띄웁니다. suites 가 nil 이면 Go 기본 스위트입니다.
@@ -68,37 +72,169 @@ func handshakeWith(addr, sni string, pool *x509.CertPool, suites []uint16) (*tls
 	return &st, nil
 }
 
-// RSA 인증 스위트만 쓰는 레거시 클라이언트도 가로채야 합니다. 예전에는 프록시가 ECDSA 리프만 써서
-// 직접 접속은 되는데 프록시를 거치면 "handshake failure" 로 깨졌습니다.
-func TestLegacyClientGetsRSALeaf(t *testing.T) {
-	up, _, _ := rsaServer(t, nil)
-	addr, pool := tlsFront(t, netip.MustParseAddrPort(up.Listener.Addr().String()), &config.Config{UpstreamInsecure: true})
-
-	for name, suites := range map[string][]uint16{
-		"ECDHE-RSA only":  {tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA},
-		"static RSA only": {tls.TLS_RSA_WITH_AES_128_CBC_SHA},
-	} {
-		st, err := handshakeWith(addr, "legacy.test", pool, suites)
-		if err != nil {
-			t.Fatalf("%s: legacy client failed through the proxy: %v", name, err)
-		}
-		if alg := st.PeerCertificates[0].PublicKeyAlgorithm; alg != x509.RSA {
-			t.Errorf("%s: leaf key %v, want RSA", name, alg)
-		}
-	}
-
-	// 최신 클라이언트는 여전히 ECDSA 리프와 최신 스위트를 받습니다.
-	c, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: pool, ServerName: "modern.test"})
+// 리프는 ECDSA P-256 이 기본이고, ECDSA 를 쓸 수 없는 클라이언트에게만 RSA 를 줍니다(PRD §8.1). 둘 다
+// 쓸 수 없는 클라이언트만 디스패처가 ClientHello 를 보고 통과시킵니다.
+func TestLeafTypePerClient(t *testing.T) {
+	ca, err := tlsmitm.LoadOrCreate(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	st := c.ConnectionState()
-	if alg := st.PeerCertificates[0].PublicKeyAlgorithm; alg != x509.ECDSA {
-		t.Errorf("modern client got a %v leaf, want ECDSA", alg)
+	tls12 := func(suites ...uint16) *tls.Config {
+		return &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: suites}
 	}
-	if st.Version != tls.VersionTLS13 {
-		t.Errorf("modern client negotiated %x, want TLS 1.3", st.Version)
+	tls10 := func(suites ...uint16) *tls.Config {
+		return &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10, CipherSuites: suites}
+	}
+	neither := tls12(tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	neither.CurvePreferences = []tls.CurveID{tls.CurveP384} // P-256 리프를 쓸 수 없고 RSA 스위트도 없음
+	for name, tc := range map[string]struct {
+		conf *tls.Config
+		want tlsmitm.LeafType
+	}{
+		"modern":                {&tls.Config{}, tlsmitm.LeafECDSA},
+		"TLS 1.2 ECDSA":         {tls12(tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA), tlsmitm.LeafECDSA},
+		"TLS 1.0 ECDSA":         {tls10(tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA), tlsmitm.LeafECDSA},
+		"ECDSA and RSA offered": {tls12(tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256), tlsmitm.LeafECDSA},
+		"ECDHE-RSA only":        {tls12(tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256), tlsmitm.LeafRSA},
+		"static RSA only":       {tls12(tls.TLS_RSA_WITH_AES_128_CBC_SHA), tlsmitm.LeafRSA},
+		"static RSA TLS 1.0":    {tls10(tls.TLS_RSA_WITH_AES_128_CBC_SHA), tlsmitm.LeafRSA},
+		"static RSA 3DES":       {tls10(tls.TLS_RSA_WITH_3DES_EDE_CBC_SHA), tlsmitm.LeafRSA},
+		"neither":               {neither, tlsmitm.LeafNone},
+	} {
+		cli, srv := net.Pipe()
+		tc.conf.ServerName, tc.conf.InsecureSkipVerify = "svc.test", true
+		done := make(chan struct{})
+		go func() { defer close(done); _ = tls.Client(cli, tc.conf).Handshake() }()
+		hello, _ := transparent.PeekHello(srv, 5*time.Second)
+		_ = srv.Close()
+		_ = cli.Close()
+		<-done
+		if hello == nil {
+			t.Fatalf("%s: ClientHello not parsed", name)
+		}
+		if got := ca.LeafFor(hello); got != tc.want {
+			t.Errorf("%s: leaf=%v, want %v", name, got, tc.want)
+		}
+		if got := ca.ClientSupportsLeaf(hello); got != (tc.want != tlsmitm.LeafNone) {
+			t.Errorf("%s: supports=%v", name, got)
+		}
+	}
+	if !ca.ClientSupportsLeaf(nil) || ca.LeafFor(nil) != tlsmitm.LeafECDSA {
+		t.Error("an unparsable hello must be handled as before")
+	}
+}
+
+// RSA 인증 스위트만 쓰는 레거시 클라이언트도 감사를 피하지 못합니다. 프록시의 CA 가 서명한 RSA 리프로
+// 가로채고, HTTP/2 는 그 리프에 맞는 AEAD 스위트가 있을 때만 씁니다.
+func TestRSAClientsAreInspected(t *testing.T) {
+	logs := captureAudit(t)
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "app "+r.Proto)
+	}))
+	up.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	up.EnableHTTP2 = true
+	up.StartTLS()
+	t.Cleanup(up.Close)
+	cfg := policytest.Config(policytest.Deny("http", config.Match{Host: policytest.L("*"), PathPrefix: "/admin"}))
+	cfg.UpstreamInsecure = true
+	addr, pool := tlsFront(t, netip.MustParseAddrPort(up.Listener.Addr().String()), cfg)
+
+	for name, tc := range map[string]struct {
+		suites []uint16
+		min    uint16
+		proto  string
+		leaf   x509.PublicKeyAlgorithm
+	}{
+		"static RSA":             {[]uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA}, tls.VersionTLS12, "HTTP/1.1", x509.RSA},
+		"static RSA, TLS 1.0":    {[]uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA}, tls.VersionTLS10, "HTTP/1.1", x509.RSA},
+		"ECDHE-RSA CBC":          {[]uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}, tls.VersionTLS12, "HTTP/1.1", x509.RSA},
+		"ECDHE-RSA AEAD uses h2": {[]uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, tls.VersionTLS12, "HTTP/2.0", x509.RSA},
+		// ECDSA 를 CBC 로만, AEAD 는 RSA 로만 제안: ECDSA 리프를 주므로 CBC 로 맺어지고 h2 를 쓰면 끊깁니다.
+		"ECDSA CBC with RSA AEAD": {[]uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+			tls.VersionTLS12, "HTTP/1.1", x509.ECDSA},
+	} {
+		maxVersion := uint16(tls.VersionTLS12)
+		if tc.min == tls.VersionTLS10 {
+			maxVersion = tls.VersionTLS10
+		}
+		var leaf x509.PublicKeyAlgorithm
+		c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "rsa.test", MinVersion: tc.min, MaxVersion: maxVersion,
+				CipherSuites: tc.suites, NextProtos: []string{"h2", "http/1.1"},
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					leaf = cs.PeerCertificates[0].PublicKeyAlgorithm
+					return nil
+				}},
+		}}
+		resp, err := c.Get("https://" + addr + "/" + strings.ReplaceAll(name, " ", "-"))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Proto != tc.proto || string(body) != "app "+tc.proto || leaf != tc.leaf {
+			t.Errorf("%s: status=%d proto=%s leaf=%v body=%q", name, resp.StatusCode, resp.Proto, leaf, body)
+		}
+		resp, err = c.Get("https://" + addr + "/admin")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: the HTTP rule must apply: %d", name, resp.StatusCode)
+		}
+		c.CloseIdleConnections()
+	}
+	waitLog(t, logs, `"path":"/static-RSA"`)
+}
+
+// 업스트림 TLS 의 하한은 1.2 이고 upstream_tls.min_version 으로만 낮춥니다(PRD §8.3).
+func TestUpstreamMinimumTLSVersion(t *testing.T) {
+	old := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "tls10 ok")
+	}))
+	old.TLS = &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10}
+	old.StartTLS()
+	t.Cleanup(old.Close)
+	dst := netip.MustParseAddrPort(old.Listener.Addr().String())
+
+	resetAutoBypass()
+	addr, pool := tlsFront(t, dst, &config.Config{UpstreamInsecure: true})
+	status, body := getVia(t, addr, pool, "old.test")
+	if status != http.StatusBadGateway || !strings.Contains(body, "min_version") {
+		t.Fatalf("TLS 1.0 upstream accepted by default: status=%d body=%q", status, body)
+	}
+	resetAutoBypass()
+
+	addr, pool = tlsFront(t, dst, &config.Config{UpstreamInsecure: true, UpstreamMinVersion: "1.0"})
+	if status, body := getVia(t, addr, pool, "old.test"); status != http.StatusOK || body != "tls10 ok" {
+		t.Fatalf("min_version 1.0: status=%d body=%q", status, body)
+	}
+	// TLS 1.0 에서 h2 를 고르는 서버(HTTP/2 를 켠 구형 설정)는 h2 로는 요청을 받지 않으므로 HTTP/1.1 로
+	// 맺어야 합니다. 클라이언트도 같은 버전을 받습니다.
+	h2old := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "tls10 "+r.Proto)
+	}))
+	h2old.EnableHTTP2 = true
+	h2old.TLS = &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10, NextProtos: []string{"h2", "http/1.1"}}
+	h2old.StartTLS()
+	t.Cleanup(h2old.Close)
+	addr, pool = tlsFront(t, netip.MustParseAddrPort(h2old.Listener.Addr().String()),
+		&config.Config{UpstreamInsecure: true, UpstreamMinVersion: "1.0"})
+	c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
+		ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "old.test"}}}
+	resp, err := c.Get("https://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "tls10 HTTP/1.1" || resp.ProtoMajor != 1 {
+		t.Fatalf("h2 over TLS 1.0: status=%d client=%s body=%q", resp.StatusCode, resp.Proto, b)
+	}
+	if _, err := policy.Compile(&config.Config{UpstreamMinVersion: "1.4"}); err == nil {
+		t.Fatal("an unknown min_version must be rejected")
 	}
 }
 
@@ -162,25 +298,9 @@ func TestIncompatibleUpstreamLearnedAsBypass(t *testing.T) {
 	if status != http.StatusBadGateway || !strings.Contains(body, "Incompatible TLS server") {
 		t.Fatalf("status=%d body=%q", status, body)
 	}
-	reason, ok := AutoBypassed("10.13.13.9:1", dst, "odd.test")
+	reason, ok := AutoBypassed("127.0.0.1:1", dst, "odd.test")
 	if !ok || !strings.Contains(reason, "incompatible") {
-		t.Fatalf("incompatible upstream not learned for all clients: ok=%v reason=%q", ok, reason)
-	}
-}
-
-// 업스트림 TLS 를 Transport 대신 handshakeUpstream 으로 맺어도, 서버가 h2 를 지원하면 업스트림 구간은
-// 계속 HTTP/2 여야 합니다(ALPN 결과를 Transport 가 이어받음).
-func TestTLSUpstreamStillNegotiatesH2(t *testing.T) {
-	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "upstream="+r.Proto)
-	}))
-	up.EnableHTTP2 = true
-	up.StartTLS()
-	t.Cleanup(up.Close)
-	addr, pool := tlsFront(t, netip.MustParseAddrPort(up.Listener.Addr().String()), &config.Config{UpstreamInsecure: true})
-	status, body := getVia(t, addr, pool, "h2.test")
-	if status != http.StatusOK || body != "upstream=HTTP/2.0" {
-		t.Fatalf("status=%d body=%q", status, body)
+		t.Fatalf("incompatible upstream not learned: ok=%v reason=%q", ok, reason)
 	}
 }
 
@@ -193,7 +313,7 @@ func TestLegacyCipherClientNotOfferedH2(t *testing.T) {
 	c := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "legacy.test", MaxVersion: tls.VersionTLS12,
-			CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA}, NextProtos: []string{"h2", "http/1.1"}},
+			CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA}, NextProtos: []string{"h2", "http/1.1"}},
 	}}
 	resp, err := c.Get("https://" + addr + "/")
 	if err != nil {

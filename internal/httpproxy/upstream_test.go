@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"vpnproxy/internal/audit"
 	"vpnproxy/internal/config"
 	"vpnproxy/internal/tlsmitm"
 )
@@ -22,7 +23,7 @@ import (
 func resetAutoBypass() {
 	ResetAutoBypass()
 	autoBypass.Lock()
-	autoBypass.trusted = map[netip.Addr]time.Time{}
+	autoBypass.trusted = map[string]time.Time{}
 	autoBypass.Unlock()
 }
 
@@ -161,7 +162,7 @@ func TestCertRejectionFromTrustedClientLearnedForThatClient(t *testing.T) {
 		t.Fatal("the pinned client must reject the proxy certificate")
 	}
 	waitLog(t, logs, `"event":"auto-bypass-learned"`)
-	if !strings.Contains(logs.String(), `"scope":"this-client"`) {
+	if !strings.Contains(logs.String(), `"scope":"this-peer"`) {
 		t.Errorf("the scope should be logged:\n%s", logs.String())
 	}
 	reason, ok := AutoBypassed("127.0.0.1:40000", dst, "pinned.example")
@@ -188,8 +189,8 @@ func TestCertRejectionFromTrustedClientLearnedForThatClient(t *testing.T) {
 	}
 }
 
-// 클라이언트 인증서를 요구하는 서버(mTLS)는 누가 접속하든 프록시가 대신 인증할 수 없으므로 모든
-// 클라이언트에 대해 학습합니다.
+// 클라이언트 인증서를 요구하는 서버(mTLS)는 프록시가 대신 인증할 수 없으므로 학습합니다. 학습은
+// (피어, SNI) 단위입니다(PRD §7.2).
 func TestAutoBypassLearnedFromClientCertRequest(t *testing.T) {
 	resetAutoBypass()
 	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -205,11 +206,49 @@ func TestAutoBypassLearnedFromClientCertRequest(t *testing.T) {
 	if status, _ := getVia(t, addr, pool, "mtls.example"); status != http.StatusBadGateway {
 		t.Fatalf("status=%d", status)
 	}
-	for _, src := range []string{"127.0.0.1:1", "10.13.13.3:2"} {
-		reason, ok := AutoBypassed(src, dst, "mtls.example")
-		if !ok || !strings.Contains(reason, "client certificate") {
-			t.Fatalf("mTLS server not learned for %s: ok=%v reason=%q", src, ok, reason)
-		}
+	reason, ok := AutoBypassed("127.0.0.1:1", dst, "mtls.example")
+	if !ok || !strings.Contains(reason, "client certificate") {
+		t.Fatalf("mTLS server not learned: ok=%v reason=%q", ok, reason)
+	}
+	if _, ok := AutoBypassed("10.13.13.3:2", dst, "mtls.example"); ok {
+		t.Fatal("learning must be limited to the peer that saw it")
+	}
+}
+
+// 학습의 키는 터널 주소가 아니라 피어의 공개키입니다. 같은 주소라도 키를 다시 발급하면 다른
+// 피어이고, 학습 기간은 1시간입니다.
+func TestAutoBypassKeyedByPeerAndExpires(t *testing.T) {
+	resetAutoBypass()
+	t.Cleanup(func() { audit.SetPeers(nil) })
+	a, b := netip.MustParseAddr("10.13.13.2"), netip.MustParseAddr("10.13.13.3")
+	audit.SetPeers(map[netip.Addr]audit.Peer{a: {Name: "peer1", PublicKey: "KEY-A"}, b: {Name: "peer2", PublicKey: "KEY-B"}})
+	dst := netip.MustParseAddrPort("192.0.2.10:443")
+	learnBypass("10.13.13.2:1000", dst, "App.Example.", "test")
+	if _, ok := AutoBypassed("10.13.13.2:2000", netip.MustParseAddrPort("198.51.100.1:443"), "app.example"); !ok {
+		t.Fatal("the same peer and SNI must match (any address)")
+	}
+	if _, ok := AutoBypassed("10.13.13.3:1000", dst, "app.example"); ok {
+		t.Fatal("another peer matched")
+	}
+	audit.SetPeers(map[netip.Addr]audit.Peer{a: {Name: "peer1", PublicKey: "KEY-A2"}})
+	if _, ok := AutoBypassed("10.13.13.2:2000", dst, "app.example"); ok {
+		t.Fatal("a reissued key is a different peer")
+	}
+
+	autoBypass.Lock()
+	var expires time.Time
+	for k, e := range autoBypass.entries {
+		expires = e.expires
+		e.expires = time.Now().Add(-time.Second)
+		autoBypass.entries[k] = e
+	}
+	autoBypass.Unlock()
+	if d := time.Until(expires); d > time.Hour || d < 59*time.Minute {
+		t.Fatalf("ttl=%v, want about 1h", d)
+	}
+	audit.SetPeers(map[netip.Addr]audit.Peer{a: {Name: "peer1", PublicKey: "KEY-A"}})
+	if _, ok := AutoBypassed("10.13.13.2:2000", dst, "app.example"); ok {
+		t.Fatal("an expired entry matched")
 	}
 }
 
@@ -217,17 +256,16 @@ func TestAutoBypassLearnedFromClientCertRequest(t *testing.T) {
 func TestResetAutoBypass(t *testing.T) {
 	resetAutoBypass()
 	dst := netip.MustParseAddrPort("192.0.2.10:443")
-	learnServerBypass("127.0.0.1:1", dst, "a.example", "test")
+	learnBypass("127.0.0.1:1", dst, "a.example", "test")
 	noteClientTrust("127.0.0.1:1")
-	learnClientBypass("127.0.0.1:1", dst, "b.example", "test")
+	learnClientRejection("127.0.0.1:1", dst, "b.example", "test")
 	if n := ResetAutoBypass(); n != 2 {
 		t.Fatalf("cleared %d entries, want 2", n)
 	}
-	if _, ok := AutoBypassed("127.0.0.1:1", dst, "a.example"); ok {
-		t.Fatal("server-scoped entry survived the reset")
-	}
-	if _, ok := AutoBypassed("127.0.0.1:1", dst, "b.example"); ok {
-		t.Fatal("client-scoped entry survived the reset")
+	for _, sni := range []string{"a.example", "b.example"} {
+		if _, ok := AutoBypassed("127.0.0.1:1", dst, sni); ok {
+			t.Fatalf("%s survived the reset", sni)
+		}
 	}
 }
 
@@ -239,7 +277,10 @@ func TestBypassKey(t *testing.T) {
 	if bypassKey(dst, "App.Example.") != bypassKey(netip.MustParseAddrPort("192.0.2.9:443"), "app.example") {
 		t.Error("an SNI key must survive CDN IP changes and spelling differences")
 	}
-	if bypassKey(dst, "app.example") == bypassKey(netip.MustParseAddrPort("[2001:db8::1]:8443"), "app.example") {
-		t.Error("different ports are different services")
+	if bypassKey(dst, "a.example") == bypassKey(dst, "b.example") {
+		t.Error("different names are different services")
+	}
+	if bypassKey(dst, "") == bypassKey(netip.MustParseAddrPort("192.0.2.9:443"), "") {
+		t.Error("without SNI the destination IP is the key")
 	}
 }

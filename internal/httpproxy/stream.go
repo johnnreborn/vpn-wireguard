@@ -229,7 +229,7 @@ type streamReplacer struct {
 	maxS  int         // 가장 긴 검색어(carry 윈도우 계산용)
 	carry []byte
 	out   []byte // 반환할 준비가 된 변환된 바이트
-	eof   bool
+	err   error  // rc 가 돌려준 마지막 오류(io.EOF 포함)
 
 	event string
 	tag   reqTag
@@ -248,14 +248,14 @@ func newStreamReplacer(rc io.ReadCloser, subs [][2][]byte, event string, tag req
 }
 
 func (s *streamReplacer) Read(p []byte) (int, error) {
-	for len(s.out) == 0 && !s.eof {
+	for len(s.out) == 0 && s.err == nil {
 		tmp := make([]byte, 16<<10)
 		n, err := s.rc.Read(tmp)
 		data := append(s.carry, tmp[:n]...)
 		var emit []byte
 		emit, s.carry = applyStream(data, s.subs, s.maxS, err != nil)
 		if err != nil {
-			s.eof = true
+			s.err = err
 			emit = append(emit, s.carry...) // 붙잡아 둔 것을 모두 플러시
 			s.carry = nil
 		}
@@ -264,8 +264,10 @@ func (s *streamReplacer) Read(p []byte) (int, error) {
 	}
 	n := copy(p, s.out)
 	s.out = s.out[n:]
-	if len(s.out) == 0 && s.eof {
-		return n, io.EOF
+	if len(s.out) == 0 && s.err != nil {
+		// 업스트림이 중간에 끊긴 오류는 그대로 전달합니다. EOF 로 바꾸면 잘린 응답이 클라이언트에게
+		// 완성된 것처럼 보입니다.
+		return n, s.err
 	}
 	return n, nil
 }

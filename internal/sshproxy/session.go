@@ -100,6 +100,7 @@ func handleSession(nc ssh.NewChannel, upstream *ssh.Client, p peer, store *polic
 	s.reqMu.Lock()
 	s.closeBoth()
 	s.reqMu.Unlock()
+	s.input.finish()
 }
 
 func (s *session) forwardRequest(req *ssh.Request) {
@@ -274,16 +275,27 @@ func (in *sessionInput) Flush() {
 	}
 }
 
-// sessionOutput 은 서버 출력을 shell guard 에 보여 줍니다. shell guard 는 터미널
-// 에코를 이용해 실제로 입력된 것이 무엇인지 판별합니다.
+// finish 는 세션이 끝날 때 남은 감사 기록(닫지 않은 SFTP 파일의 전송량)을 남깁니다.
+func (in *sessionInput) finish() {
+	if inputMode(in.mode.Load()) == modeSFTP {
+		in.sftp.finish()
+	}
+}
+
+// sessionOutput 은 서버 출력을 shell guard(터미널 에코로 실제 입력을 판별)나 SFTP 감사에
+// 보여 줍니다.
 type sessionOutput struct {
 	w  io.Writer
 	in *sessionInput
 }
 
 func (o *sessionOutput) Write(p []byte) (int, error) {
-	if inputMode(o.in.mode.Load()) == modeShell {
+	switch inputMode(o.in.mode.Load()) {
+	case modeShell:
 		o.in.shell.Observe(p)
+	case modeSFTP:
+		// 파일 핸들과 실제로 전송한 바이트 수는 서버의 응답에 있습니다.
+		o.in.sftp.observeServer(p)
 	}
 	return o.w.Write(p)
 }

@@ -4,6 +4,7 @@ package policy
 // 규칙에 가려 절대 도달하지 않는 규칙, DB 도구를 깨뜨리는 규칙)를 알려 줍니다.
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -152,6 +153,10 @@ var toolInitQueries = []string{
 // Warnings 는 적용은 하지만 운영자가 확인해야 할 내용입니다.
 func (p *Policy) Warnings() []string {
 	var out []string
+	if p.cfg.InterceptInProxy {
+		out = append(out, p.cfg.ProxyError("intercept",
+			errors.New("intercept has moved to the policy file (policy.yaml); it is still applied from here for now")).Error())
+	}
 	for _, r := range p.mysql {
 		if r.allow || (r.queryRe == nil && r.commands == nil) {
 			continue

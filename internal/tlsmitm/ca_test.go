@@ -30,7 +30,7 @@ func TestLeafCacheBoundedLRU(t *testing.T) {
 	}
 	ca.mu.Lock()
 	n := ca.lru.Len()
-	_, hot := ca.cache["example.com"]
+	_, hot := ca.cache[cacheKey{name: "example.com"}]
 	ca.mu.Unlock()
 	if n > maxLeafCache {
 		t.Fatalf("cache grew past the bound: %d", n)

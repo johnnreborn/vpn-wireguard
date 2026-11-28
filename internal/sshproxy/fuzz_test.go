@@ -22,6 +22,16 @@ func FuzzSFTP(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 20, 3, 0, 0, 0, 1, 0, 0, 0, 4, 'f', 'i', 'l', 'e', 0, 0, 0, 1, 0, 0, 0, 0}, 7)
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 3}, 2)
 	f.Fuzz(func(t *testing.T, b []byte, split int) {
+		// 서버 방향의 응답 파서: 앞에서 요청을 기록해 두고 같은 바이트를 응답으로도 해석합니다.
+		both := newSFTPSniffer(io.Discard, peer{})
+		_, _ = both.Write(b)
+		if split >= 0 && split < len(b) {
+			both.observeServer(b[:split])
+			both.observeServer(b[split:])
+		} else {
+			both.observeServer(b)
+		}
+		both.finish()
 		for _, w := range []io.Writer{newSFTPSniffer(io.Discard, peer{}), newSFTPBlocker(io.Discard, "blocked", peer{})} {
 			if split >= 0 && split < len(b) {
 				_, _ = w.Write(b[:split])

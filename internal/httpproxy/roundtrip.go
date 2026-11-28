@@ -1,7 +1,6 @@
 package httpproxy
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +15,9 @@ import (
 	"vpnproxy/internal/policy"
 	"vpnproxy/internal/transparent"
 )
+
+// ruleDomainFronting 은 SNI 와 Host 불일치를 차단할 때의 rule_id 입니다.
+const ruleDomainFronting = "builtin:domain-fronting"
 
 // modBodyCap 은 전송 중 재작성을 위해 본문을 버퍼링하는 양의 상한입니다. 더 큰
 // 본문은 가용성을 지키기 위해 수정하지 않고 그대로 스트리밍합니다.
@@ -64,12 +66,18 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 		clientHdr = req.Header.Clone()
 	}
 
-	// 호스트 규칙은 Host 헤더뿐 아니라 TLS 서버 이름에도 적용됩니다. 둘은 서로 다를 수
-	// 있으며, 어느 한쪽이라도 차단된 사이트를 가리키면 거부하기에 충분합니다.
+	// HTTP 규칙은 Host(:authority) 기준입니다(PRD §6.3). TLS SNI 는 tls 연결 규칙이 봅니다.
 	websocket := strings.EqualFold(req.Header.Get("Upgrade"), "websocket")
 	dec := pol.EvalHTTPRequest(req.Method, host, path, websocket)
-	if sni != "" && sni != host {
-		dec = dec.Merge(pol.EvalHTTPRequest(req.Method, sni, path, websocket))
+	if policy.DomainFronted(sni, host) {
+		block := pol.BlockDomainFronting()
+		if block && !dec.Block {
+			dec = policy.HTTPDecision{Block: true, RuleID: ruleDomainFronting, Status: http.StatusForbidden,
+				Message:   "Blocked by the VPN audit policy: the TLS server name (" + sni + ") and the Host (" + host + ") differ.",
+				Monitored: dec.Monitored}
+		}
+		audit.Log(proto, "domain-fronting", "src", src, "dst", dst, "sni", sni, "host", host, "method", req.Method,
+			"path", logPath, "warning", "the TLS server name and the Host header differ", "blocked", dec.Block)
 	}
 	if dec.Block {
 		kv := append([]any{"src", src, "method", req.Method, "host", host, "path", logPath, "dst", dst}, dec.LogKV()...)
@@ -81,12 +89,9 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 		return synthBlock(req, dec), nil
 	}
 
-	// 본문은 관찰하거나 변조하려면 평문이어야 합니다. 모든 브라우저는 gzip, br, zstd 를
-	// 요청하는데 이 중 일부만 여기서 디코딩할 수 있습니다. 클라이언트의 선호를 제거하면
-	// transport 가 gzip 을 직접 협상하고 투명하게 압축을 풀어 주므로, 클라이언트는
-	// identity 응답을 받게 됩니다.
-	RequestPlaintextBody(req)
-	// 압축된 WebSocket 프레임도 똑같이 불투명할 것입니다(RFC 7692 는 선택 사항입니다).
+	// HTTP 본문의 압축 협상(Accept-Encoding)은 건드리지 않습니다. 본문은 원본 인코딩 그대로
+	// 전달하고 로깅할 때만 풉니다(PRD §9.1). 압축된 WebSocket 프레임은 불투명하므로 확장 협상은
+	// 지웁니다(RFC 7692 는 선택 사항입니다).
 	if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
 		req.Header.Del("Sec-WebSocket-Extensions")
 	}
@@ -97,10 +102,11 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 		ApplyRequestMods(req, mods)
 	}
 
-	// 스트림을 깨뜨리지 않으면서 요청 본문의 일부를 상한을 두고 샘플링합니다.
-	var reqBuf *cappedBuffer
-	if req.Body != nil && req.Body != http.NoBody && req.Header.Get("Content-Encoding") == "" && sampleable(req.Header.Get("Content-Type")) {
-		reqBuf = &cappedBuffer{max: 2048}
+	// 스트림을 깨뜨리지 않으면서 요청 본문의 앞부분을 상한을 두고 샘플링합니다.
+	var reqBuf *bodySample
+	reqEnc, reqKnown := contentCoding(req.Header)
+	if req.Body != nil && req.Body != http.NoBody && reqKnown && sampleable(req.Header.Get("Content-Type")) {
+		reqBuf = newBodySample(reqEnc)
 		req.Body = &teeReadCloser{rc: req.Body, w: reqBuf}
 	}
 
@@ -147,7 +153,19 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	if d := headerDiff(upstreamHdr, resp.Header); d != "" {
 		kv = append(kv, "respHeadersChanged", d)
 	}
-	kv = append(kv, "reqBodySample", redactCreds(bufStr(reqBuf)), "duration_ms", time.Since(start).Milliseconds())
+	reqText, reqErr := reqBuf.text()
+	kv = append(kv, "reqBodySample", reqText, "duration_ms", time.Since(start).Milliseconds())
+	if _, ok := req.Context().Value(wsHolderKey{}).(*wsHolder); ok {
+		// 클라이언트는 HTTP/2 Extended CONNECT 를 보냈습니다. 규칙은 HTTP/1.1 Upgrade 와 같게 GET 으로
+		// 평가했습니다.
+		kv = append(kv, "extendedConnect", true, "clientMethod", http.MethodConnect)
+	}
+	if reqEnc != "" && reqBuf != nil {
+		kv = append(kv, "reqBodyEncoding", reqEnc)
+		if reqErr != nil {
+			kv = append(kv, "reqBodySampleError", reqErr.Error())
+		}
+	}
 	audit.Log(proto, "request", append(kv, dec.LogKV()...)...)
 
 	tag := reqTag{proto: proto, src: src, host: host, path: logPath, dst: dst}
@@ -155,8 +173,12 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	// 업그레이드 응답(101)은 절대 건드리지 않습니다. ReverseProxy 가 WebSocket 프레임을
 	// 하이재킹해서 터널링하려면 원본 본문이 필요합니다.
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		tag.log("upgrade", "protocol", resp.Header.Get("Upgrade"))
-		if strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+		protocol := resp.Header.Get("Upgrade")
+		if protocol == "" && websocket {
+			protocol = "websocket" // HTTP/2 업스트림의 응답에는 Upgrade 헤더가 없습니다
+		}
+		tag.log("upgrade", "protocol", protocol)
+		if strings.EqualFold(protocol, "websocket") {
 			if rwc, ok := resp.Body.(io.ReadWriteCloser); ok {
 				resp.Body = newWSTap(rwc, tag)
 			}
@@ -173,9 +195,14 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	wantMod := mods.Any && len(mods.RespBody) > 0
 	ct := resp.Header.Get("Content-Type")
+	enc, known := contentCoding(resp.Header)
 	switch {
-	case !modifiableEncoding(resp.Header):
-		// 서버가 그래도 압축했습니다. 샘플링하면 압축된 바이트만 로그에 남게 됩니다.
+	case !known:
+		// 풀 수 없는 인코딩입니다. 손대지 않고 전달하며, 샘플링하면 압축된 바이트만 남으므로 남기지
+		// 않습니다.
+		if wantMod {
+			tag.log("modify-response", "bodyRewritten", false, "reason", "unsupported content encoding")
+		}
 		tag.log("response-encoded", "encoding", resp.Header.Get("Content-Encoding"))
 
 	case resp.ContentLength < 0 || isEventStream(ct):
@@ -186,22 +213,35 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 		if isEventStream(ct) {
 			event = "sse-data"
 		}
-		if lit := literalPairs(mods.RespBody); wantMod && len(lit) > 0 {
-			resp.Body = newStreamReplacer(resp.Body, lit, event, tag)
-			if policy.HasRegex(mods.RespBody) {
-				tag.log("modify-response", "regexOnStreamSkipped", true)
+		lit := literalPairs(mods.RespBody)
+		if wantMod && policy.HasRegex(mods.RespBody) {
+			tag.log("modify-response", "regexOnStreamSkipped", true)
+		}
+		switch {
+		case wantMod && len(lit) > 0:
+			if enc == "" {
+				resp.Body = newStreamReplacer(resp.Body, lit, event, tag)
+			} else {
+				resp.Body = newRecodingBody(resp.Body, enc, lit, event, tag)
 			}
-		} else if isEventStream(ct) {
+			// 길이가 바뀔 수 있으므로 길이를 알리지 않습니다.
+			resp.ContentLength = -1
+			resp.Header.Del("Content-Length")
+		case !isEventStream(ct) && !sampleable(ct):
+		case enc != "":
+			resp.Body = newEncodedTap(resp.Body, enc, event, tag)
+		case isEventStream(ct):
 			resp.Body = newSSETap(resp.Body, tag)
-		} else if sampleable(ct) {
+		default:
 			resp.Body = newStreamReplacer(resp.Body, nil, event, tag)
 		}
 
 	default:
-		// 유한 본문: 상한까지 버퍼링해서 정확히 재작성(정규식 포함)한 뒤 샘플링합니다.
-		// 상한을 넘으면 수정하지 않고 그대로 스트리밍합니다(ok=false).
+		// 유한 본문: 상한까지 버퍼링해서 정확히 재작성(정규식 포함)한 뒤 샘플링합니다. 인코딩된
+		// 본문은 풀어서 치환하고 같은 인코딩으로 다시 압축합니다. 상한을 넘거나 풀 수 없으면 원본
+		// 그대로 전달합니다(ok=false).
 		if wantMod {
-			nb, n, ok := rewriteBody(resp.Body, mods.RespBody)
+			nb, n, ok := rewriteBody(resp.Body, enc, mods.RespBody)
 			resp.Body = nb
 			if ok {
 				resp.ContentLength = n
@@ -211,12 +251,20 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 			tag.log("modify-response", "bodyRewritten", ok)
 		}
 		if sampleable(ct) {
-			buf := &cappedBuffer{max: 2048}
+			sample := newBodySample(enc)
 			resp.Body = &teeLogReadCloser{
 				rc:  resp.Body,
-				buf: buf,
+				buf: sample,
 				onClose: func() {
-					tag.log("response-body", "sample", redactCreds(buf.String()))
+					text, err := sample.text()
+					switch {
+					case err != nil:
+						tag.log("response-encoded", "encoding", enc, "reason", "could not decode: "+err.Error())
+					case enc != "":
+						tag.log("response-body", "sample", text, "encoding", enc)
+					default:
+						tag.log("response-body", "sample", text)
+					}
 				},
 			}
 		}
@@ -241,20 +289,15 @@ func literalPairs(subs []policy.BodySub) [][2][]byte {
 	return out
 }
 
-// RequestPlaintextBody 는 클라이언트의 Accept-Encoding 을 제거해서 압축을 transport 가
-// 직접 처리하게 합니다.
-func RequestPlaintextBody(req *http.Request) {
-	req.Header.Del("Accept-Encoding")
-}
-
 // ApplyRequestMods 는 요청 쪽 헤더와 본문 변조를 제자리에서 적용합니다.
 func ApplyRequestMods(req *http.Request, m policy.HTTPMods) {
 	if !m.Any {
 		return
 	}
 	applyReqHeaders(req, m)
-	if len(m.ReqBody) > 0 && req.Body != nil && req.Body != http.NoBody && modifiableBody(req.Header) {
-		nb, n, ok := rewriteBody(req.Body, m.ReqBody)
+	enc, known := contentCoding(req.Header)
+	if len(m.ReqBody) > 0 && req.Body != nil && req.Body != http.NoBody && known && !isEventStream(req.Header.Get("Content-Type")) {
+		nb, n, ok := rewriteBody(req.Body, enc, m.ReqBody)
 		req.Body = nb
 		if ok {
 			req.ContentLength = n
@@ -291,37 +334,8 @@ func applyRespHeaders(resp *http.Response, m policy.HTTPMods) {
 	}
 }
 
-// modifiableBody 는 본문을 버퍼링해서 재작성해도 안전한지 알려 줍니다. 콘텐츠
-// 인코딩(압축)되어 있거나 server-sent-event 스트림이면 안 됩니다.
-func modifiableBody(h http.Header) bool {
-	return modifiableEncoding(h) && !isEventStream(h.Get("Content-Type"))
-}
-
-func modifiableEncoding(h http.Header) bool {
-	ce := h.Get("Content-Encoding")
-	return ce == "" || strings.EqualFold(ce, "identity")
-}
-
 func isEventStream(ct string) bool {
 	return strings.Contains(strings.ToLower(ct), "event-stream")
-}
-
-// rewriteBody 는 modBodyCap 바이트까지 버퍼링해서 치환을 적용하고, 새 본문과 그 길이를
-// 반환합니다. 상한보다 큰 본문은 수정하지 않고 그대로 스트리밍하므로(ok=false), 큰
-// 다운로드/업로드가 버퍼링되는 일은 없습니다.
-func rewriteBody(rc io.ReadCloser, subs []policy.BodySub) (io.ReadCloser, int64, bool) {
-	if rc == nil {
-		return rc, 0, false
-	}
-	head, err := io.ReadAll(io.LimitReader(rc, modBodyCap+1))
-	if err != nil || len(head) > modBodyCap {
-		return &joinReadCloser{r: io.MultiReader(bytes.NewReader(head), rc), c: rc}, -1, false
-	}
-	_ = rc.Close()
-	for _, s := range subs {
-		head = s.Apply(head)
-	}
-	return io.NopCloser(bytes.NewReader(head)), int64(len(head)), true
 }
 
 // joinReadCloser 는 접두 바이트를 먼저 내보낸 뒤 나머지 reader 를 이어서 스트리밍하며,
@@ -471,7 +485,8 @@ const credKeys = `(?:pass(?:word|wd)?|pwd|secret|token|api[-_]?key|apikey|access
 
 var (
 	credForm = regexp.MustCompile(`(?i)\b(` + credKeys + `)(=)[^&\s"']*`)
-	credJSON = regexp.MustCompile(`(?i)("` + credKeys + `"\s*:\s*)"[^"]*"`)
+	// 값이 샘플 경계에서 잘려 닫는 따옴표가 없어도 가립니다. 이스케이프한 따옴표는 값의 일부입니다.
+	credJSON = regexp.MustCompile(`(?i)("` + credKeys + `"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|\\?$)`)
 )
 
 // redactCreds 는 로그에 남기기 전에 쿼리 문자열이나 본문 샘플의 자격증명 값을
@@ -575,32 +590,6 @@ func sampleable(ct string) bool {
 	return false
 }
 
-func bufStr(b *cappedBuffer) string {
-	if b == nil {
-		return ""
-	}
-	return b.String()
-}
-
-// cappedBuffer 는 최대 max 바이트까지만 쌓습니다.
-type cappedBuffer struct {
-	buf bytes.Buffer
-	max int
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if rem := c.max - c.buf.Len(); rem > 0 {
-		if len(p) > rem {
-			c.buf.Write(p[:rem])
-		} else {
-			c.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (c *cappedBuffer) String() string { return c.buf.String() }
-
 // teeReadCloser 는 읽은 바이트를 w 로 미러링합니다(요청 본문에 사용).
 type teeReadCloser struct {
 	rc io.ReadCloser
@@ -619,7 +608,7 @@ func (t *teeReadCloser) Close() error { return t.rc.Close() }
 // teeLogReadCloser 는 응답 바이트를 미러링하다가 Close 할 때 샘플을 로그로 남깁니다.
 type teeLogReadCloser struct {
 	rc      io.ReadCloser
-	buf     *cappedBuffer
+	buf     *bodySample
 	onClose func()
 	logged  bool
 }

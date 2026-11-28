@@ -56,7 +56,8 @@ func Run(listen string, ca *tlsmitm.CA, store *policy.Store, guard *netguard.Gua
 	dialer := &quic.Transport{Conn: dialConn}
 
 	upstream := &http3.Transport{
-		TLSClientConfig: &tls.Config{NextProtos: []string{alpnH3}},
+		TLSClientConfig:    &tls.Config{NextProtos: []string{alpnH3}},
+		DisableCompression: true, // 원본 인코딩 그대로 전달합니다(TCP 경로와 같음)
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, qc *quic.Config) (quic.EarlyConnection, error) {
 			ua, err := net.ResolveUDPAddr("udp", addr)
 			if err != nil {

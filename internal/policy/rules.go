@@ -508,7 +508,8 @@ func (v Verdict) LogKV() []any {
 	return kv
 }
 
-// Merge 는 같은 대상에 대한 두 평가(예: Host 와 SNI)를 합칩니다. 어느 한쪽이라도 차단하면 차단합니다.
+// Merge 는 같은 대상에 대한 두 평가(예: HTTP/3 의 authority 와 TLS 서버 이름)를 합칩니다. 어느
+// 한쪽이라도 차단하면 차단합니다.
 func (v Verdict) Merge(o Verdict) Verdict {
 	monitored := v.Monitored
 	for _, id := range o.Monitored {
@@ -717,6 +718,21 @@ func (p *Policy) HTTPRulesMayMatch(host string) bool {
 }
 
 // --- MySQL --------------------------------------------------------------------
+
+// MySQLRulesMayMatch 는 server 로 가는 쿼리에 MySQL 차단 규칙이 걸릴 수 있는지 알려 줍니다(사용자는
+// TLS 를 맺기 전에 알 수 없으므로 따지지 않음). 가로챌 수 없는 클라이언트를 통과시킬지 정할 때
+// 씁니다. 그러지 않으면 클라이언트가 TLS 설정만 바꿔 명시적인 정책을 피할 수 있습니다.
+func (p *Policy) MySQLRulesMayMatch(server netip.AddrPort) bool {
+	for _, r := range p.mysql {
+		if r.allow || r.monitor {
+			continue
+		}
+		if r.servers == nil || slices.ContainsFunc(r.servers, func(m serverMatch) bool { return m.match(server) }) {
+			return true
+		}
+	}
+	return false
+}
 
 func (r *rule) matchEndpoint(server netip.AddrPort, user string) bool {
 	if r.servers != nil && !slices.ContainsFunc(r.servers, func(m serverMatch) bool { return m.match(server) }) {

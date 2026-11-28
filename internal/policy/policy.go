@@ -9,6 +9,7 @@ package policy
 
 import (
 	"bytes"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ type Policy struct {
 
 	upstreamRoots    *x509.CertPool // nil 이면 시스템 루트
 	upstreamInsecure []string       // 검증을 건너뛸 호스트 패턴
+	upstreamMin      uint16         // 업스트림 TLS 버전 하한
 
 	dnsUpstreams []string
 	allow        []netguard.AllowEntry
@@ -238,6 +240,17 @@ func (p *Policy) compileSettings() error {
 		p.mysqlMaxQ = n
 	}
 
+	switch cfg.UpstreamMinVersion {
+	case "", "1.2":
+		p.upstreamMin = tls.VersionTLS12
+	case "1.1":
+		p.upstreamMin = tls.VersionTLS11
+	case "1.0":
+		p.upstreamMin = tls.VersionTLS10
+	default:
+		return bad("upstream_tls.min_version", fmt.Errorf("unknown version %q (want \"1.2\", \"1.1\" or \"1.0\")", cfg.UpstreamMinVersion))
+	}
+
 	if path := cfg.UpstreamCAFile; path != "" {
 		pemBytes, err := os.ReadFile(path)
 		if err != nil {
@@ -358,25 +371,25 @@ func compileConnRules(cfg *config.Config, section string, in []config.ConnRule) 
 		at := fmt.Sprintf("%s[%d]", section, i)
 		var cr connRule
 		if r.CIDR != "" && r.IP != "" {
-			return nil, cfg.ProxyError(at, errors.New("set either ip or cidr, not both"))
+			return nil, cfg.InterceptError(at, errors.New("set either ip or cidr, not both"))
 		}
 		switch {
 		case r.CIDR != "":
 			pfx, err := netip.ParsePrefix(r.CIDR)
 			if err != nil {
-				return nil, cfg.ProxyError(at+".cidr", err)
+				return nil, cfg.InterceptError(at+".cidr", err)
 			}
 			cr.prefix, cr.hasNet = pfx.Masked(), true
 		case r.IP != "":
 			a, err := netip.ParseAddr(r.IP)
 			if err != nil {
-				return nil, cfg.ProxyError(at+".ip", err)
+				return nil, cfg.InterceptError(at+".ip", err)
 			}
 			a = a.Unmap()
 			cr.prefix, cr.hasNet = netip.PrefixFrom(a, a.BitLen()), true
 		}
 		if err := checkPorts(r.Ports); err != nil {
-			return nil, cfg.ProxyError(at+".ports", err)
+			return nil, cfg.InterceptError(at+".ports", err)
 		}
 		if len(r.Ports) > 0 {
 			cr.ports = map[uint16]bool{}
@@ -386,10 +399,10 @@ func compileConnRules(cfg *config.Config, section string, in []config.ConnRule) 
 		}
 		var err error
 		if cr.sni, err = compileHostRule(r.SNI); err != nil {
-			return nil, cfg.ProxyError(at+".sni", err)
+			return nil, cfg.InterceptError(at+".sni", err)
 		}
 		if !cr.hasNet && cr.ports == nil && cr.sni == "" {
-			return nil, cfg.ProxyError(at, errors.New("needs at least one of ip, cidr, ports, sni"))
+			return nil, cfg.InterceptError(at, errors.New("needs at least one of ip, cidr, ports, sni"))
 		}
 		out = append(out, cr)
 	}
@@ -611,6 +624,17 @@ func (p *Policy) VerifyUpstream(name string, chain []*x509.Certificate) error {
 	_, err := chain[0].Verify(x509.VerifyOptions{DNSName: name, Roots: p.upstreamRoots, Intermediates: inter})
 	return err
 }
+
+// UpstreamMinVersion 은 프록시가 업스트림에 맺는 TLS 의 버전 하한입니다(기본 1.2).
+func (p *Policy) UpstreamMinVersion() uint16 {
+	if p.upstreamMin == 0 {
+		return tls.VersionTLS12
+	}
+	return p.upstreamMin
+}
+
+// BlockDomainFronting 은 TLS SNI 와 Host 가 다른 HTTP 요청을 차단하는지 알려 줍니다(기본값 false).
+func (p *Policy) BlockDomainFronting() bool { return p.cfg.HTTP.BlockDomainFronting }
 
 // AutoBypass 는 MITM 이 불가능하다고 드러난 TLS 목적지를 자동으로 통과시키는지 알려 줍니다(기본값 true).
 func (p *Policy) AutoBypass() bool {

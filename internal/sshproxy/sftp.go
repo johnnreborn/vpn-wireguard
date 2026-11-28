@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"strings"
+	"sync"
 
 	"vpnproxy/internal/audit"
 )
@@ -27,12 +28,27 @@ const (
 	fxpSetstat  = 9
 	fxpSymlink  = 20
 	fxpStatus   = 101
+	fxpHandle   = 102
+	fxpData     = 103
 	fxpName     = 104
 	fxpExtended = 200
 
+	fxOK               = 0
+	fxEOF              = 1
 	fxPermissionDenied = 3
 
 	maxSFTPPacket = 1 << 20
+
+	// sftpKeep 은 패킷마다 해석하려고 모으는 앞부분의 상한입니다. 필요한 것은 요청 id, 핸들, 경로와
+	// 데이터 길이이고, 파일 데이터 자체는 모으지 않고 건너뜁니다.
+	sftpKeep = 64 << 10
+	// maxSFTPFrame 을 넘는 길이는 스트림이 SFTP 가 아니거나 동기가 어긋났다는 뜻입니다.
+	maxSFTPFrame = 16 << 20
+	// maxSFTPHandles 와 maxSFTPPending 은 세션 하나가 추적하는 열린 파일과 응답을 기다리는 요청의
+	// 상한입니다. 클라이언트와 서버가 표를 무한히 키울 수 없게 합니다.
+	maxSFTPHandles = 1024
+	maxSFTPPending = 4096
+	maxSFTPHandle  = 256 // 프로토콜이 정한 핸들 길이의 상한
 )
 
 // SSH_FXP_OPEN 의 pflags(draft-ietf-secsh-filexfer-02 §6.3). v5 이상의 desired-access 도 하위 두
@@ -66,49 +82,196 @@ func openAccess(pflags uint32) (access, flags string) {
 	return access, strings.Join(names, ",")
 }
 
-// sftpSniffer 는 클라이언트->서버 채널 writer 를 감쌉니다. 바이트는 항상 그대로
-// 통과시키면서 SFTP 요청 스트림도 파싱해서 파일 작업(open/remove/rename/mkdir/...)을
-// 감사합니다.
+// sftpFramer 는 SFTP 스트림을 패킷 단위로 나눕니다. 패킷의 앞부분(sftpKeep)만 모으고 나머지는
+// 건너뛰므로, 큰 READ/WRITE 데이터가 메모리를 늘리거나 동기를 깨지 않습니다.
+type sftpFramer struct {
+	buf    []byte // 길이 4바이트와 모으는 중인 앞부분
+	skip   uint32 // 건너뛸 남은 바이트
+	broken bool
+}
+
+// feed 는 p 를 소비하며 완성된 패킷마다 emit(타입, 타입 뒤의 앞부분)을 부릅니다.
+func (f *sftpFramer) feed(p []byte, emit func(typ byte, body []byte)) {
+	for len(p) > 0 && !f.broken {
+		if f.skip > 0 {
+			n := min(int(f.skip), len(p))
+			f.skip -= uint32(n)
+			p = p[n:]
+			continue
+		}
+		if len(f.buf) < 4 {
+			n := min(4-len(f.buf), len(p))
+			f.buf = append(f.buf, p[:n]...)
+			p = p[n:]
+			if len(f.buf) < 4 {
+				return
+			}
+		}
+		length := binary.BigEndian.Uint32(f.buf[:4])
+		if length == 0 || length > maxSFTPFrame {
+			f.broken, f.buf = true, nil // 동기 어긋남. 이 방향의 파싱을 중단합니다
+			return
+		}
+		keep := min(int(length), sftpKeep)
+		n := min(4+keep-len(f.buf), len(p))
+		f.buf = append(f.buf, p[:n]...)
+		p = p[n:]
+		if len(f.buf) < 4+keep {
+			return
+		}
+		emit(f.buf[4], f.buf[5:])
+		f.skip = length - uint32(keep)
+		f.buf = f.buf[:0]
+	}
+}
+
+// sftpFile 은 열려 있는 파일 핸들 하나의 누적 전송량입니다.
+type sftpFile struct {
+	path, access  string
+	read, written uint64
+	incomplete    bool // 상한 때문에 세지 못한 전송이 있음
+}
+
+// sftpRequest 는 응답을 기다리는 요청입니다.
+type sftpRequest struct {
+	typ          byte
+	path, access string // open
+	handle       string // read, write, close
+	n            uint32 // write 의 데이터 길이
+}
+
+// sftpSniffer 는 클라이언트->서버 채널 writer 를 감쌉니다. 바이트는 항상 그대로 통과시키면서 SFTP
+// 요청과 서버의 응답(observeServer)을 해석해 파일 작업과 전송량을 감사합니다. read·write 는
+// 패킷마다 남기지 않고 핸들별로 더해, 파일을 닫을 때(또는 세션이 끝날 때) 한 번 남깁니다.
 type sftpSniffer struct {
 	w    io.Writer
 	peer peer
 
-	acc []byte // 쌓아 둔, 아직 파싱하지 않은 바이트
+	requests  sftpFramer // 클라이언트 방향 고루틴만 씁니다
+	responses sftpFramer // 서버 방향 고루틴만 씁니다
+
+	mu      sync.Mutex
+	files   map[string]*sftpFile
+	pending map[uint32]sftpRequest
+	done    bool
 }
 
 func newSFTPSniffer(w io.Writer, p peer) *sftpSniffer {
-	return &sftpSniffer{w: w, peer: p}
+	return &sftpSniffer{w: w, peer: p, files: map[string]*sftpFile{}, pending: map[uint32]sftpRequest{}}
 }
 
 func (s *sftpSniffer) Write(p []byte) (int, error) {
-	n, err := s.w.Write(p)
-	if err == nil {
-		s.acc = append(s.acc, p[:n]...)
-		s.parse()
-		// 패킷 하나가 거대한 경우(예: 큰 WRITE 페이로드)를 대비해 메모리를 제한합니다.
-		if len(s.acc) > maxSFTPPacket {
-			s.acc = nil
-		}
-	}
-	return n, err
+	// 전달하기 전에 해석합니다. 전달한 뒤라면 서버의 응답이 요청을 기록하기 전에 도착할 수 있습니다.
+	s.requests.feed(p, s.handle)
+	return s.w.Write(p)
 }
 
-func (s *sftpSniffer) parse() {
-	for {
-		if len(s.acc) < 5 {
+// observeServer 는 서버가 클라이언트에게 보내는 바이트를 봅니다(전달은 호출자가 합니다).
+func (s *sftpSniffer) observeServer(p []byte) { s.responses.feed(p, s.response) }
+
+// expect 는 응답을 기다리는 요청을 기록합니다. 표가 가득 차면 그 핸들의 전송량이 불완전하다고
+// 표시합니다.
+func (s *sftpSniffer) expect(id []byte, r sftpRequest) {
+	if len(id) < 4 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return
+	}
+	if len(s.pending) >= maxSFTPPending {
+		if f := s.files[r.handle]; f != nil {
+			f.incomplete = true
+		}
+		return
+	}
+	s.pending[binary.BigEndian.Uint32(id)] = r
+}
+
+func (s *sftpSniffer) response(typ byte, body []byte) {
+	if (typ != fxpStatus && typ != fxpHandle && typ != fxpData) || len(body) < 4 {
+		return
+	}
+	id, rest := binary.BigEndian.Uint32(body), body[4:]
+	var logs []func()
+	defer func() {
+		for _, l := range logs {
+			l() // 로그는 잠금을 푼 뒤에 남깁니다
+		}
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.pending[id]
+	if !ok || s.done {
+		return
+	}
+	delete(s.pending, id)
+	switch typ {
+	case fxpHandle:
+		handle, _, ok := readString(rest)
+		if !ok || r.typ != fxpOpen || len(handle) > maxSFTPHandle {
 			return
 		}
-		length := binary.BigEndian.Uint32(s.acc[:4])
-		if length == 0 || length > maxSFTPPacket {
-			s.acc = nil // 동기 어긋남 / 크기 초과. 이 스트림의 파싱을 중단합니다
+		if len(s.files) >= maxSFTPHandles {
+			logs = append(logs, func() {
+				audit.Log("ssh-sftp", "handle-untracked", s.peer.kv("path", r.path, "reason", "too many open files")...)
+			})
 			return
 		}
-		if len(s.acc) < int(4+length) {
-			return // 패킷의 나머지를 기다립니다
+		s.files[handle] = &sftpFile{path: r.path, access: r.access}
+	case fxpData:
+		if f := s.files[r.handle]; f != nil && r.typ == fxpRead && len(rest) >= 4 {
+			f.read += uint64(binary.BigEndian.Uint32(rest))
 		}
-		body := s.acc[4 : 4+length]
-		s.acc = s.acc[4+length:]
-		s.handle(body[0], body[1:])
+	case fxpStatus:
+		if len(rest) < 4 {
+			return
+		}
+		code := binary.BigEndian.Uint32(rest)
+		f := s.files[r.handle]
+		switch r.typ {
+		case fxpOpen:
+			if code != fxOK {
+				logs = append(logs, func() { audit.Log("ssh-sftp", "open-failed", s.peer.kv("path", r.path, "status", code)...) })
+			}
+		case fxpWrite:
+			if f != nil && code == fxOK {
+				f.written += uint64(r.n)
+			}
+		case fxpClose:
+			if f != nil {
+				delete(s.files, r.handle)
+				logs = append(logs, s.summary(f))
+			}
+		}
+	}
+}
+
+// summary 는 핸들 하나의 전송 결과를 남기는 함수를 만듭니다. 값은 지금 복사해 둡니다.
+func (s *sftpSniffer) summary(f *sftpFile, extra ...any) func() {
+	kv := s.peer.kv("path", f.path, "access", f.access, "bytes_read", f.read, "bytes_written", f.written)
+	if f.incomplete {
+		kv = append(kv, "bytes_incomplete", true)
+	}
+	kv = append(kv, extra...)
+	return func() { audit.Log("ssh-sftp", "close", kv...) }
+}
+
+// finish 는 세션이 끝날 때 아직 닫지 않은 파일의 전송량을 남깁니다.
+func (s *sftpSniffer) finish() {
+	s.mu.Lock()
+	var logs []func()
+	if !s.done {
+		s.done = true
+		for _, f := range s.files {
+			logs = append(logs, s.summary(f, "reason", "session ended before close"))
+		}
+		s.files, s.pending = nil, nil
+	}
+	s.mu.Unlock()
+	for _, l := range logs {
+		l()
 	}
 }
 
@@ -120,11 +283,23 @@ func (s *sftpSniffer) handle(typ byte, body []byte) {
 		// 경로만으로는 다운로드와 업로드를 구분할 수 없으므로 pflags 도 남깁니다.
 		if path, rest, ok := readString(afterID(body)); ok {
 			kv := s.peer.kv("path", path)
+			access := ""
 			if len(rest) >= 4 {
-				access, flags := openAccess(binary.BigEndian.Uint32(rest))
+				var flags string
+				access, flags = openAccess(binary.BigEndian.Uint32(rest))
 				kv = append(kv, "access", access, "flags", flags)
 			}
 			audit.Log("ssh-sftp", "open", kv...)
+			s.expect(body, sftpRequest{typ: fxpOpen, path: path, access: access})
+		}
+	case fxpRead, fxpClose:
+		if h, _, ok := readString(afterID(body)); ok && len(h) <= maxSFTPHandle {
+			s.expect(body, sftpRequest{typ: typ, handle: h})
+		}
+	case fxpWrite:
+		// id, handle, offset(8), 데이터 길이(4). 데이터 자체는 보지 않습니다.
+		if h, rest, ok := readString(afterID(body)); ok && len(h) <= maxSFTPHandle && len(rest) >= 12 {
+			s.expect(body, sftpRequest{typ: typ, handle: h, n: binary.BigEndian.Uint32(rest[8:])})
 		}
 	case fxpOpendir:
 		if path, ok := stringAfterID(body); ok {
@@ -190,7 +365,9 @@ type sftpBlocker struct {
 }
 
 func newSFTPBlocker(client io.Writer, msg string, p peer) *sftpBlocker {
-	return &sftpBlocker{client: client, msg: msg, audit: newSFTPSniffer(io.Discard, p)}
+	audit := newSFTPSniffer(io.Discard, p)
+	audit.done = true // 서버에 닿지 않으므로 응답을 기다리거나 전송량을 세지 않습니다
+	return &sftpBlocker{client: client, msg: msg, audit: audit}
 }
 
 func (b *sftpBlocker) Write(p []byte) (int, error) {

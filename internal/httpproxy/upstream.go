@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,7 +56,7 @@ func upstreamTLSConfig(pol *policy.Policy, name string, protos []string, onCertR
 	return &tls.Config{
 		ServerName:         name,
 		NextProtos:         protos,
-		MinVersion:         tls.VersionTLS10, // 가용성: 레거시만 지원하는 서버에도 접속하기 위함
+		MinVersion:         pol.UpstreamMinVersion(), // 기본 1.2. upstream_tls.min_version 으로만 낮춥니다(PRD §8.3)
 		InsecureSkipVerify: true,
 		VerifyConnection:   VerifyUpstream(pol, name),
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -86,7 +85,8 @@ func WriteUpstreamError(w http.ResponseWriter, r *http.Request, proto, dst strin
 		audit.Log(proto, "upstream-tls-incompatible", "src", r.RemoteAddr, "dst", dst, "host", r.Host, "err", ie.Err.Error())
 		writePage(w, http.StatusBadGateway, "&#9888;", "Incompatible TLS server",
 			"The server at "+r.Host+" uses a TLS version or cipher the VPN audit proxy cannot speak ("+ie.Err.Error()+
-				"). Reload the page: the next connection is passed through to the server without inspection.")
+				"). Reload the page: the next connection is passed through to the server without inspection. "+
+				"If the server only speaks TLS 1.0 or 1.1, the operator can instead lower upstream_tls.min_version.")
 		return
 	}
 	audit.Log(proto, "upstream error", "src", r.RemoteAddr, "dst", dst, "host", r.Host, "err", err.Error())
@@ -130,11 +130,13 @@ func BlockResponse(req *http.Request, status int, msg string) *http.Response {
 // --- 자동 통과(auto-bypass) -------------------------------------------------------
 
 const (
-	// autoBypassTTL 동안 학습한 목적지를 통과시킵니다. 인증서 피닝 앱은 계속 피닝하므로 길게 두되,
-	// 상황이 바뀌면 다시 검사하도록 영구히 두지는 않습니다.
-	autoBypassTTL = 6 * time.Hour
+	// autoBypassTTL 동안 학습한 (피어, SNI)를 통과시킵니다(PRD §7.2). 영구히 두지 않아야 상황이
+	// 바뀌면 다시 검사합니다.
+	autoBypassTTL = time.Hour
 	// maxAutoBypass 는 학습 테이블 크기의 상한입니다.
 	maxAutoBypass = 4096
+	// echReason 은 ECH 를 쓰는 클라이언트의 거부를 학습할 때의 사유입니다.
+	echReason = "client requires Encrypted Client Hello (ech_required)"
 )
 
 type bypassEntry struct {
@@ -142,25 +144,21 @@ type bypassEntry struct {
 	expires time.Time
 }
 
-// 학습한 통과 대상은 두 범위로 나눕니다.
+// 학습은 항상 (피어, SNI) 단위입니다. 한 피어에서 배운 것이 다른 피어의 감청을 끄지 않습니다. 원인은
+// 세 가지입니다: 클라이언트가 프록시 인증서를 거부함(인증서 피닝), 업스트림이 클라이언트 인증서를
+// 요청함(mTLS), ECH 를 쓰는 클라이언트가 거부함. 프록시가 맺을 수 없는 업스트림 TLS 도 같은
+// 방식으로 통과시킵니다.
 //
-//   - 서버 범위: 서버가 클라이언트 인증서를 요구(mTLS)하는 것처럼 목적지 자체의 속성입니다. 누가
-//     접속하든 MITM 이 불가능하므로 모든 클라이언트에 적용합니다.
-//   - 클라이언트 범위: 클라이언트가 프록시 인증서를 거부한 것은 그 기기(또는 앱)의 속성입니다. 기기
-//     하나가 CA 를 설치하지 않았다고 다른 사용자의 감청까지 꺼지면 안 되므로 그 클라이언트에만
-//     적용합니다.
-//
-// 클라이언트 범위의 학습에는 조건이 하나 더 있습니다. 그 클라이언트가 최근에 프록시 인증서를 받아들인
-// 적이 있어야 합니다(trusted). CA 를 설치한 기기에서 특정 목적지만 거부한다면 인증서 피닝이므로
+// 인증서 거부의 학습에는 조건이 하나 더 있습니다. 그 피어가 최근에 프록시 인증서를 받아들인 적이
+// 있어야 합니다(trusted). CA 를 설치한 기기에서 특정 목적지만 거부한다면 인증서 피닝이므로
 // 통과시켜 가용성을 지키고, CA 를 아직 설치하지 않은 기기의 거부는 학습하지 않습니다. 그렇게 해야
-// "CA 설치 전에 먼저 접속해 본" 기기가 설치 뒤에도 몇 시간 동안 감청에서 빠지는 일이 없고, 사용자는
-// 인증서 오류를 보고 CA 를 설치하게 됩니다.
+// "CA 설치 전에 먼저 접속해 본" 기기가 설치 뒤에도 감청에서 빠지는 일이 없고, 사용자는 인증서
+// 오류를 보고 CA 를 설치하게 됩니다.
 var autoBypass = struct {
 	sync.Mutex
-	server  map[string]bypassEntry   // bypassKey -> 항목
-	client  map[string]bypassEntry   // 클라이언트 IP + "|" + bypassKey -> 항목
-	trusted map[netip.Addr]time.Time // 프록시 인증서를 받아들인 클라이언트 -> 마지막 시각
-}{server: map[string]bypassEntry{}, client: map[string]bypassEntry{}, trusted: map[netip.Addr]time.Time{}}
+	entries map[string]bypassEntry // 피어 + "|" + bypassKey -> 항목
+	trusted map[string]time.Time   // 프록시 인증서를 받아들인 피어 -> 마지막 시각
+}{entries: map[string]bypassEntry{}, trusted: map[string]time.Time{}}
 
 // trustWindow 는 클라이언트가 프록시 인증서를 받아들인 뒤, 그 기기를 "CA 를 신뢰하는 기기"로 보는
 // 기간입니다. 기기는 보통 계속 새 연결을 맺으므로 그때마다 갱신됩니다.
@@ -175,112 +173,114 @@ func clientIP(src string) (netip.Addr, bool) {
 	return ap.Addr().Unmap(), true
 }
 
+// peerID 는 src 의 피어를 식별합니다. WireGuard 공개키이고, 피어를 모르는 구성(VPN 인터페이스를
+// 관리하지 않음)에서는 클라이언트 주소입니다. 같은 터널 주소라도 키를 다시 발급하면 다른 피어입니다.
+func peerID(src string) (string, bool) {
+	ip, ok := clientIP(src)
+	if !ok {
+		return "", false
+	}
+	if p, ok := audit.PeerOf(ip); ok && p.PublicKey != "" {
+		return p.PublicKey, true
+	}
+	return ip.String(), true
+}
+
 // noteClientTrust 는 src 의 클라이언트가 프록시 인증서로 핸드셰이크를 마쳤음을 기록합니다.
 func noteClientTrust(src string) {
-	ip, ok := clientIP(src)
+	peer, ok := peerID(src)
 	if !ok {
 		return
 	}
 	now := time.Now()
 	autoBypass.Lock()
 	defer autoBypass.Unlock()
-	if _, known := autoBypass.trusted[ip]; !known && len(autoBypass.trusted) >= maxAutoBypass {
+	if _, known := autoBypass.trusted[peer]; !known && len(autoBypass.trusted) >= maxAutoBypass {
 		for k, t := range autoBypass.trusted {
 			if now.Sub(t) > trustWindow {
 				delete(autoBypass.trusted, k)
 			}
 		}
 		if len(autoBypass.trusted) >= maxAutoBypass {
-			autoBypass.trusted = map[netip.Addr]time.Time{}
+			autoBypass.trusted = map[string]time.Time{}
 		}
 	}
-	autoBypass.trusted[ip] = now
+	autoBypass.trusted[peer] = now
 }
 
-// putBypass 는 m 에 항목을 넣고(상한을 지키며) 새로 학습했는지 알려 줍니다. 락을 쥔 채로 부릅니다.
-func putBypass(m *map[string]bypassEntry, k, reason string, now time.Time) bool {
-	if _, known := (*m)[k]; !known && len(*m) >= maxAutoBypass {
-		for key, e := range *m {
-			if now.After(e.expires) {
-				delete(*m, key)
+// putBypass 는 항목을 넣고(상한을 지키며) 새로 학습했는지 알려 줍니다. 락을 쥔 채로 부릅니다.
+func putBypass(k, reason string, now time.Time) bool {
+	e, known := autoBypass.entries[k]
+	if !known && len(autoBypass.entries) >= maxAutoBypass {
+		for key, old := range autoBypass.entries {
+			if now.After(old.expires) {
+				delete(autoBypass.entries, key)
 			}
 		}
-		if len(*m) >= maxAutoBypass {
-			*m = map[string]bypassEntry{}
+		if len(autoBypass.entries) >= maxAutoBypass {
+			autoBypass.entries = map[string]bypassEntry{}
 		}
 	}
-	_, known := (*m)[k]
-	(*m)[k] = bypassEntry{reason: reason, expires: now.Add(autoBypassTTL)}
-	return !known
+	autoBypass.entries[k] = bypassEntry{reason: reason, expires: now.Add(autoBypassTTL)}
+	return !known || now.After(e.expires)
 }
 
-// learnServerBypass 는 목적지 자체가 MITM 을 허용하지 않는 경우(mTLS)를 모든 클라이언트에 대해
-// 학습합니다. 지금 연결은 이미 프록시 인증서를 내민 뒤라 되돌릴 수 없고, 앱이 다시 연결하면
-// 디스패처가 통과시킵니다. 실제로 통과시킬지는 그때의 정책(intercept.autoBypass, HTTP 규칙)이 정합니다.
-func learnServerBypass(src string, dst netip.AddrPort, sni, reason string) {
-	autoBypass.Lock()
-	learned := putBypass(&autoBypass.server, bypassKey(dst, sni), reason, time.Now())
-	autoBypass.Unlock()
-	if learned {
-		audit.Log("tls", "auto-bypass-learned", "src", src, "dst", dst.String(), "sni", sni, "reason", reason,
-			"scope", "all-clients", "ttlMin", int(autoBypassTTL/time.Minute))
-	}
-}
-
-// learnClientBypass 는 클라이언트가 프록시 인증서를 거부한 목적지를 그 클라이언트에 대해서만
-// 학습합니다. 그 클라이언트가 최근 프록시 인증서를 받아들인 적이 없으면(CA 미설치로 보임) 학습하지
-// 않고, 운영자가 원인을 알 수 있게 기록만 남깁니다.
-func learnClientBypass(src string, dst netip.AddrPort, sni, reason string) {
-	ip, ok := clientIP(src)
+// learnBypass 는 src 의 피어에 대해 목적지를 학습합니다. 지금 연결은 이미 프록시 인증서를 내민 뒤라
+// 되돌릴 수 없고, 앱이 다시 연결하면 디스패처가 통과시킵니다. 실제로 통과시킬지는 그때의
+// 정책(intercept.auto_bypass, HTTP 규칙)이 정합니다.
+func learnBypass(src string, dst netip.AddrPort, sni, reason string) {
+	peer, ok := peerID(src)
 	if !ok {
 		return
 	}
-	now := time.Now()
 	autoBypass.Lock()
-	last, seen := autoBypass.trusted[ip]
-	trusted := seen && now.Sub(last) <= trustWindow
-	learned := false
-	if trusted {
-		learned = putBypass(&autoBypass.client, ip.String()+"|"+bypassKey(dst, sni), reason, now)
-	}
+	learned := putBypass(peer+"|"+bypassKey(dst, sni), reason, time.Now())
 	autoBypass.Unlock()
-	switch {
-	case !trusted:
-		audit.Log("tls", "cert-rejected", "src", src, "dst", dst.String(), "sni", sni, "reason", reason,
-			"learned", false, "hint", "this client has not accepted the proxy CA yet; install ca.crt as a trusted root")
-	case learned:
+	if learned {
 		audit.Log("tls", "auto-bypass-learned", "src", src, "dst", dst.String(), "sni", sni, "reason", reason,
-			"scope", "this-client", "ttlMin", int(autoBypassTTL/time.Minute))
+			"scope", "this-peer", "ttlMin", int(autoBypassTTL/time.Minute))
 	}
 }
 
-// lookupBypass 는 m 에서 살아 있는 항목을 찾습니다(만료되었으면 지웁니다). 락을 쥔 채로 부릅니다.
-func lookupBypass(m map[string]bypassEntry, k string, now time.Time) (string, bool) {
-	e, ok := m[k]
+// learnClientRejection 은 클라이언트가 프록시 인증서를 거부한 목적지를 학습합니다. 그 피어가 최근
+// 프록시 인증서를 받아들인 적이 없으면(CA 미설치로 보임) 학습하지 않고, 운영자가 원인을 알 수 있게
+// 기록만 남깁니다.
+func learnClientRejection(src string, dst netip.AddrPort, sni, reason string) {
+	peer, ok := peerID(src)
+	if !ok {
+		return
+	}
+	autoBypass.Lock()
+	last, seen := autoBypass.trusted[peer]
+	trusted := seen && time.Since(last) <= trustWindow
+	autoBypass.Unlock()
+	if !trusted {
+		audit.Log("tls", "cert-rejected", "src", src, "dst", dst.String(), "sni", sni, "reason", reason,
+			"learned", false, "hint", "this client has not accepted the proxy CA yet; install ca.crt as a trusted root")
+		return
+	}
+	learnBypass(src, dst, sni, reason)
+}
+
+// AutoBypassed 는 src 의 피어에서 dst/sni 로 가는 연결이 MITM 불가로 학습되어 있으면 그 이유를
+// 반환합니다.
+func AutoBypassed(src string, dst netip.AddrPort, sni string) (string, bool) {
+	peer, ok := peerID(src)
 	if !ok {
 		return "", false
 	}
-	if now.After(e.expires) {
-		delete(m, k)
+	k := peer + "|" + bypassKey(dst, sni)
+	autoBypass.Lock()
+	defer autoBypass.Unlock()
+	e, ok := autoBypass.entries[k]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(e.expires) {
+		delete(autoBypass.entries, k)
 		return "", false
 	}
 	return e.reason, true
-}
-
-// AutoBypassed 는 src 에서 dst/sni 로 가는 연결이 MITM 불가로 학습되어 있으면 그 이유를 반환합니다.
-// 서버 범위 항목은 모든 클라이언트에, 클라이언트 범위 항목은 그 클라이언트에만 적용됩니다.
-func AutoBypassed(src string, dst netip.AddrPort, sni string) (string, bool) {
-	k := bypassKey(dst, sni)
-	now := time.Now()
-	autoBypass.Lock()
-	defer autoBypass.Unlock()
-	if r, ok := lookupBypass(autoBypass.server, k, now); ok {
-		return r, true
-	}
-	if ip, ok := clientIP(src); ok {
-		return lookupBypass(autoBypass.client, ip.String()+"|"+k, now)
-	}
-	return "", false
 }
 
 // ResetAutoBypass 는 학습한 통과 대상을 모두 지우고 지운 개수를 반환합니다. 정책을 리로드할 때
@@ -289,19 +289,18 @@ func AutoBypassed(src string, dst netip.AddrPort, sni string) (string, bool) {
 func ResetAutoBypass() int {
 	autoBypass.Lock()
 	defer autoBypass.Unlock()
-	n := len(autoBypass.server) + len(autoBypass.client)
-	autoBypass.server = map[string]bypassEntry{}
-	autoBypass.client = map[string]bypassEntry{}
+	n := len(autoBypass.entries)
+	autoBypass.entries = map[string]bypassEntry{}
 	return n
 }
 
-// bypassKey 는 SNI 가 있으면 SNI 와 포트로(CDN 처럼 IP 가 바뀌어도 같은 서비스), 없으면 목적지
-// 주소로 목적지를 식별합니다.
+// bypassKey 는 SNI 가 있으면 SNI 로(CDN 처럼 IP 가 바뀌어도 같은 서비스), 없으면 목적지 IP 로
+// 목적지를 식별합니다.
 func bypassKey(dst netip.AddrPort, sni string) string {
 	if sni == "" || sni == dst.Addr().String() {
-		return dst.String()
+		return dst.Addr().String()
 	}
-	return strings.ToLower(strings.TrimRight(sni, ".")) + "|" + strconv.Itoa(int(dst.Port()))
+	return strings.ToLower(strings.TrimRight(sni, "."))
 }
 
 // compatSuites 는 레거시 상대와도 TLS 를 맺을 수 있는 스위트 목록이고(tlsmitm.CompatCipherSuites),
@@ -353,19 +352,7 @@ func (e *IncompatibleUpstreamError) Error() string {
 func (e *IncompatibleUpstreamError) Unwrap() error { return e.Err }
 
 // tlsIncompatible 은 핸드셰이크 실패가 버전·스위트 비호환 때문인지 판별합니다.
-func tlsIncompatible(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := err.Error()
-	for _, k := range []string{"handshake failure", "protocol version not supported", "insufficient security level",
-		"unsupported protocol version", "unconfigured cipher suite", "no cipher suite supported", "no supported versions"} {
-		if strings.Contains(s, k) {
-			return true
-		}
-	}
-	return false
-}
+func tlsIncompatible(err error) bool { return tlsmitm.Incompatible(err) }
 
 // handshakeUpstream 은 dst 에 연결해 TLS 를 맺습니다. 먼저 Go 기본 스위트(최신)로 시도하고, 서버가
 // 버전·스위트 비호환으로 거절하거나 핸드셰이크 중에 연결을 끊으면 레거시 스위트(TLS 1.2 이하)로 한 번
@@ -394,6 +381,13 @@ func handshakeUpstream(ctx context.Context, pol *policy.Policy, dst netip.AddrPo
 		up := tls.Client(raw, cfg)
 		err = up.HandshakeContext(ctx)
 		if err == nil {
+			// HTTP/2 는 TLS 1.2 이상에서만 쓸 수 있습니다(RFC 7540 §9.2). upstream_tls.min_version 을 낮춰
+			// 맺은 연결에서 h2 를 고르는 서버는 요청을 보내면 연결을 끊으므로, h2 없이 다시 맺습니다.
+			if st := up.ConnectionState(); st.NegotiatedProtocol == "h2" && st.Version < tls.VersionTLS12 {
+				_ = raw.Close()
+				protos = withoutH2(protos)
+				continue
+			}
 			if legacy {
 				markLegacyUpstream(dst)
 			}
@@ -414,13 +408,13 @@ func handshakeUpstream(ctx context.Context, pol *policy.Policy, dst netip.AddrPo
 	}
 }
 
-// learnIfIncompatible 은 업스트림이 프록시와 TLS 를 맺을 수 없는 서버이면 그 목적지를 모든 클라이언트에
-// 대해 통과로 학습합니다. 지원하지 않는 상대는 손대지 않고 통과시킨다는 원칙(가용성)에 따른 것으로,
+// learnIfIncompatible 은 업스트림이 프록시와 TLS 를 맺을 수 없는 서버이면 그 목적지를 이 피어의
+// 통과 대상으로 학습합니다. 지원하지 않는 상대는 손대지 않고 통과시킨다는 원칙(가용성)에 따른 것으로,
 // 지금 연결은 이미 종단한 뒤라 실패하지만 다음 연결부터는 직접 맺습니다.
 func learnIfIncompatible(src string, dst netip.AddrPort, sni string, err error) {
 	var ie *IncompatibleUpstreamError
 	if errors.As(err, &ie) {
-		learnServerBypass(src, dst, sni, "upstream TLS is incompatible with the proxy ("+ie.Err.Error()+")")
+		learnBypass(src, dst, sni, "upstream TLS is incompatible with the proxy ("+ie.Err.Error()+")")
 	}
 }
 
@@ -429,6 +423,17 @@ func learnIfIncompatible(src string, dst netip.AddrPort, sni string, err error) 
 var certAlerts = map[string]bool{
 	"bad certificate": true, "unsupported certificate": true, "revoked certificate": true,
 	"expired certificate": true, "unknown certificate": true, "unknown certificate authority": true,
+}
+
+// isECHRequired 는 오류가 클라이언트의 ech_required 경고(코드 121)인지 알려 줍니다. 경고 이름을
+// 모르는 Go 버전은 번호로 표시합니다.
+func isECHRequired(err error) bool {
+	var op *net.OpError
+	if !errors.As(err, &op) || op.Op != "remote error" || op.Err == nil {
+		return false
+	}
+	text := strings.TrimPrefix(op.Err.Error(), "tls: ")
+	return text == "encrypted client hello required" || text == "alert(121)"
 }
 
 // certRejection 은 핸드셰이크 오류가 클라이언트의 인증서 거부 경고이면 그 경고를 반환합니다.

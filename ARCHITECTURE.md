@@ -117,10 +117,10 @@ internal/dnsproxy/       터널 DNS 리졸버(UDP·TCP), 질의 감사, 피어�
 internal/netguard/       피어 격리·내부망 보호 판정과 VPN_GUARD 방화벽 규칙.
 internal/portal/         CA 안내 페이지·다운로드, 관리 화면(관리자 피어 + 비밀번호, Host 검사, 잠금).
 internal/control/        vpnproxy ctl 유닉스 소켓 API.
-internal/transparent/    투명 인터셉트 1차 요소: ReadPrefixUntil(prefix-replay), FirstSpeaker, PeekClientHello,
+internal/transparent/    투명 인터셉트 1차 요소: ReadPrefixUntil(prefix-replay), FirstSpeaker, PeekHello,
                          Splice/Passthrough, SO_ORIGINAL_DST(v4/v6, origdst_linux.go + 비-linux 스텁).
 internal/detect/         형식 기반 프로토콜 분류(Classify) + 서버 첫 바이트 판별(MySQL greeting, SSH 배너).
-internal/tlsmitm/        로컬 Root CA 적재/생성, SNI 별 leaf 인증서 동적 발급(ECDSA, 필요할 때 RSA)·크기 상한 LRU 캐시,
+internal/tlsmitm/        로컬 Root CA 적재/생성, SNI 별 leaf 인증서 동적 발급(공유 ECDSA P-256 키, 쓸 수 없는 클라이언트용 RSA-2048, 7일)·크기 상한 LRU 캐시,
                          호환 스위트 목록(Modern/CompatCipherSuites).
 internal/httpproxy/      TLS 종단 MITM, HTTP/1.1·h2·h2c·SSE·WebSocket 역프록시, 정책·감사·변조(auditRT).
 internal/quicproxy/      HTTP/3(QUIC) 종단 MITM(quic-go http3). QUIC_MODE=mitm 전용.
@@ -154,7 +154,8 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
    - 대기 시간: 기본 `sniff_timeout_ms`(600ms), client-first 힌트 포트(80/443/…)는 5s, MySQL 포트는 0(클라이언트가 greeting 을 기다리므로).
    - 첫 바이트가 도착했는데 아직 판단할 수 없으면(`NeedMore`) 읽을 때마다 5s 씩 더 기다립니다.
 4. **판단**
-   - **바이트가 있으면** `serveClientFirst`: TLS 면 `PeekClientHello` 로 SNI 를 먼저 읽고(재생 가능), ACL → 대상 선별 → 핸들러 순.
+   - **바이트가 있으면** `serveClientFirst`: TLS 면 `PeekHello` 로 ClientHello(SNI, 지원 알고리즘)를 먼저 읽고(재생 가능), ACL → 대상 선별 → 자동 통과 →
+     ECDSA·RSA leaf 를 모두 쓸 수 없는 클라이언트 통과(`CA.ClientSupportsLeaf`) → 핸들러 순.
    - **침묵하면** `serveSilent`: ACL(차단이면 업스트림에 **연결하지 않음**, 포트 힌트로 MySQL ERR/SSH 메시지/종료) → 대상 선별 →
      업스트림 연결 후 `transparent.FirstSpeaker` 로 **시간 제한 없이** 먼저 말하는 쪽을 기다립니다.
      - 서버가 먼저: MySQL greeting → `mysqlproxy.Handle`, `SSH-` 배너 → `sshproxy.Handle`, 그 외 → 무변조 splice(지연 없음).
@@ -211,37 +212,50 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 ## 6. 프로토콜별 처리
 
 ### 6.1 TLS 종단 MITM (`httpproxy.HandleTLS`, `tlsmitm`)
-- `tls.Server` + `GetConfigForClient` 로 **ClientHello 의 SNI** 에 맞는 leaf 인증서를 `CA.CertForHello(sni, hello)`
-  로 즉석 발급해 종단. SNI 없으면 목적지 IP 로 CN(과 IP SAN) 구성. 기본은 ECDSA P-256 이고, `ClientHelloInfo.SupportsCertificate`
-  로 보아 ECDSA 로는 맺을 수 없는 클라이언트(RSA 인증 스위트만 쓰는 레거시)에만 RSA-2048 leaf 를 발급합니다(RSA 키 생성은 비싸므로
-  필요한 이름에만). 클라이언트 구간 스위트는 `CompatCipherSuites`(Go 기본 + 정적 RSA·3DES·CBC-SHA256, RC4 제외)를 허용하되 선호
-  순서는 Go 가 정하므로 최신 클라이언트는 그대로 ECDHE·AEAD/TLS 1.3 을 씁니다. 발급한 leaf 는 **크기 상한 LRU 캐시**
-  (`maxLeafCache`=1024, RSA 와 ECDSA 공용)로 재사용하되 무한히 쌓이지 않습니다.
-- **h2 는 쓸 수 있는 클라이언트에만**: TLS 1.2 미만이거나, TLS 1.3 도 ECDHE+AEAD 스위트도 제안하지 않는 클라이언트(`h2Capable`)에는
-  ALPN 에서 h2 를 뺍니다. HTTP/2 는 CBC·정적 RSA 위에서 쓸 수 없어(RFC 7540 §9.2.2) http2 서버가 연결을 거절하기 때문입니다.
-- **업스트림 핸드셰이크**(`handshakeUpstream`, ALPN 미러링·비-HTTP 릴레이·HTTP Transport 의 `DialTLSContext` 가 공유): 먼저
-  `ModernCipherSuites`(Go 안전 목록, go.mod 버전의 기본값에 기대지 않음)로 맺고, 서버가 버전·스위트 비호환으로 거절하거나 핸드셰이크 중
-  끊으면 레거시 스위트·TLS 1.2 이하로 한 번 더 시도해 성공한 목적지를 6시간 기억합니다. 서버가 클라이언트 인증서를 요청해 실패한 경우는
-  스위트와 무관하므로 재시도하지 않습니다. 레거시로도 안 되면 `IncompatibleUpstreamError` → 서버 범위로 통과 학습 + 사유 페이지.
-  Transport 는 돌려받은 `*tls.Conn` 의 ALPN 이 h2 면 HTTP/2 를 그대로 씁니다.
+- `tls.Server` + `GetConfigForClient` 로 **ClientHello 의 SNI** 에 맞는 leaf 인증서를 `CA.CertForHello(sni, hello)` 로 즉석 발급해 종단. SNI 없으면
+  목적지 IP 를 IP SAN 에 넣습니다. leaf 는 **ECDSA P-256 키 하나**(`CA.leafKey`, 프로세스마다 생성)를 같이 쓰고 유효기간 7일, NotBefore 는
+  1시간 앞당깁니다. **크기 상한 LRU 캐시**(`maxLeafCache`=1024)로 재사용하되, 만료가 하루 안으로 다가온 항목은 다시 발급합니다.
+  클라이언트 구간 스위트는 `CompatCipherSuites`(Go 기본 + 정적 RSA·3DES·CBC-SHA256, RC4 제외)를 허용하되 선호 순서는 Go 가 정하므로
+  최신 클라이언트는 그대로 ECDHE·AEAD/TLS 1.3 을 씁니다.
+- **ECDSA 를 쓸 수 없는 클라이언트**(RSA 인증 스위트만 제안)에는 **RSA-2048 leaf** 를 줍니다(PRD §8.1). `CA.LeafFor` 가
+  `ClientHelloInfo.SupportsCertificate` 로 ECDSA, 그다음 RSA 순으로 시험하며, RSA 키는 처음 필요할 때 `sync.Once` 로 한 번만 만듭니다
+  (ECDSA 클라이언트만 있으면 만들지 않음). 캐시 키는 `(이름, 종류)` 라서 클라이언트의 SNI 로 다른 종류의 항목을 덮을 수 없습니다.
+  판정에 쓰는 설정(바깥 `tls.Config`, `PeekHello`)에는 반드시 `CompatCipherSuites` 가 있어야 합니다(기본값에는 정적 RSA 가 없음). 두 leaf 를
+  모두 쓸 수 없는 클라이언트는 핸드셰이크를 시작하면 되돌릴 수 없으므로 디스패처가 `PeekHello` 결과로 통과시킵니다. HTTP 차단 규칙이
+  걸릴 수 있는 호스트(`HTTPRulesMayMatch`)는 TLS 설정만 바꿔 정책을 피할 수 없도록 통과시키지 않습니다.
+- **ALPN 은 업스트림이 정합니다**(`prime.go`, PRD §8.2). `GetConfigForClient` 안에서 클라이언트의 SNI·ALPN 목록으로 업스트림과 먼저
+  핸드셰이크하고(`primeUpstream`), 업스트림이 고른 ALPN 하나(없으면 없음)를 클라이언트에게 제안합니다. **h2 를 쓸 수 없는 클라이언트**
+  (TLS 1.2 미만, 또는 TLS 1.3 도 이번에 줄 leaf 의 키 종류에 맞는 ECDHE+AEAD 도 없음 — `h2Capable`)는 업스트림에 보내는 목록에서도 h2 를 뺍니다. HTTP/2 는 CBC 위에서
+  쓸 수 없어(RFC 7540 §9.2.2) http2 서버가 연결을 거절하기 때문입니다.
+  - 먼저 맺은 연결은 그 클라이언트 연결의 첫 업스트림으로 씁니다. HTTP 는 Transport 의 첫 `DialTLSContext` 가 `take()` 하고, 비-HTTP 는
+    `claim()` 해서 중계합니다. 5초(`primedMaxAge`) 넘게 쓰이지 않은 연결은 버리고 새로 맺습니다 — preconnect 뒤 늦은 첫 요청에서 서버가 이미
+    닫은 연결을 쓰면 net/http 가 재시도하지 않아 502 가 됩니다. 새로 맺을 때는 클라이언트와 같은 HTTP 버전을 제안합니다(`upstreamALPN`).
+    아무에게도 넘기지 않은 연결은 클라이언트 연결이 끝날 때 닫습니다.
+  - 업스트림에 실패하면, HTTP ALPN 을 제안했거나 ALPN 이 없는 클라이언트와는 핸드셰이크를 마치고 첫 요청에 그 오류를 돌려줍니다
+    (정책 판정 뒤 `WriteUpstreamError` 사유 페이지). 앱 전용 ALPN 만 제안했다면 핸드셰이크를 실패시킵니다(PRD §8.3).
+- **업스트림 핸드셰이크**(`handshakeUpstream`, 선행 핸드셰이크·Transport·WebSocket 이 공유): 버전 하한은 `upstream_tls.min_version`
+  (기본 1.2). 먼저 `ModernCipherSuites`(Go 안전 목록, go.mod 버전의 기본값에 기대지 않음)로 맺고, 서버가 버전·스위트 비호환으로 거절하거나
+  핸드셰이크 중 끊으면 레거시 스위트·TLS 1.2 이하(하한은 그대로)로 한 번 더 시도해 성공한 목적지를 6시간 기억합니다. TLS 1.2 미만으로
+  맺었는데 서버가 h2 를 고르면(HTTP/2 는 1.2 이상 전용) h2 를 빼고 다시 맺습니다. 서버가 클라이언트
+  인증서를 요청해 실패한 경우는 스위트와 무관하므로 재시도하지 않습니다. 레거시로도 안 되면 `IncompatibleUpstreamError` → 통과 학습 + 사유
+  페이지. Transport 는 돌려받은 `*tls.Conn` 의 ALPN 이 h2 면 HTTP/2 를 그대로 씁니다.
 - **업스트림 TLS 검증**(`upstreamTLSConfig`/`policy.VerifyUpstream`): 실제 서버 인증서를 시스템 루트 + `upstream_tls.ca_file` 로
   SNI(없으면 목적지 IP) 이름까지 검증합니다. `upstream_tls.insecure`(전역) 또는 `insecure_hosts`(호스트별) 에 해당하면
   건너뜁니다. 검증 실패는 `UpstreamCertError` 로 감싸 **사유를 담은 502 페이지**(`WriteUpstreamError`)로 돌려줍니다.
-- **MITM 불가 TLS 자동 통과**(`auto_bypass`, `httpproxy` 의 학습 캐시): 목적지(SNI|포트, 또는 IP)를 6시간 통과 대상으로 학습하고
-  다음 연결부터 디스패처가 passthrough 합니다(`AutoBypassed(src, dst, sni)`). 지금 연결은 이미 프록시 인증서를 내민 뒤라 되돌릴 수 없습니다.
-  - **서버 범위**(`learnServerBypass`): mTLS 요구, 맺을 수 없는 업스트림 TLS. 목적지의 속성이라 모든 클라이언트에 적용.
-  - **클라이언트 범위**(`learnClientBypass`): 클라이언트의 인증서 거부 경고. 그 클라이언트 IP(피어)에만 적용하며, 그 클라이언트가
-    `trustWindow`(24시간) 안에 프록시 인증서로 핸드셰이크를 마친 적이 있을 때만 학습합니다(`noteClientTrust`, 서버 쪽 `Handshake()`
-    성공 = 클라이언트가 Finished 를 보냄 = 인증서를 받아들임). 신뢰 기록이 없으면 CA 미설치로 보고 학습하지 않으며 `cert-rejected` 로 남깁니다.
-    예전에는 전역이라, CA 를 설치하지 않은 기기 하나가 방문한 호스트들이 모든 사용자에 대해 감청에서 빠졌습니다.
+- **MITM 불가 TLS 자동 통과**(`auto_bypass`, `httpproxy` 의 학습 캐시, PRD §7.2): **(피어, SNI)** 를 1시간 통과 대상으로 학습하고
+  다음 연결부터 디스패처가 passthrough 합니다(`AutoBypassed(src, dst, sni)`). 피어는 `audit.PeerOf` 의 공개키(모르면 클라이언트 IP), SNI 가
+  없으면 목적지 IP 입니다. 지금 연결은 이미 프록시 인증서를 내민 뒤라 되돌릴 수 없습니다. 원인:
+  - 클라이언트의 인증서 거부 경고(`learnClientRejection`). 그 피어가 `trustWindow`(24시간) 안에 프록시 인증서로 핸드셰이크를 마친 적이
+    있을 때만 학습합니다(`noteClientTrust`). 신뢰 기록이 없으면 CA 미설치로 보고 학습하지 않으며 `cert-rejected` 로 남깁니다.
+  - 업스트림의 CertificateRequest(mTLS).
+  - **`ech_required` 경고**. ECH 를 쓰는 클라이언트는 ECH 를 받아들이지 않는 프록시와 핸드셰이크를 **마친 뒤**(Finished 다음) 이 경고를
+    보내므로, `Handshake()` 오류가 아니라 이후의 읽기를 지켜봐야 합니다(`echWatch`). 키는 바깥 SNI 입니다. ECH 확장이 있다는 것만으로는
+    학습하지 않습니다(GREASE).
+  - 맺을 수 없는 업스트림 TLS(`IncompatibleUpstreamError`).
 
   HTTP 규칙이 걸릴 수 있는 호스트(`HTTPRulesMayMatch`)는 학습 결과를 적용하지 않고, SIGHUP 리로드는 학습 테이블을 비웁니다(`ResetAutoBypass`).
-- 클라이언트 ALPN 을 미러링(`h2`/`http/1.1`)해 동일 버전으로 협상. **TLS 하한은 1.0**(레거시 피어도 가로챔)이나,
-  클라이언트가 1.2 미만만 지원하면 h2 를 빼고 http/1.1 로만 종단합니다(h2 는 1.2+ 필수 — RFC 7540; h2-over-1.1 은 깨짐).
-- 클라이언트가 **HTTP 외 ALPN 만** 제시하면(`mqtt` 등) 핸드셰이크 도중 실제 서버에 같은 목록으로 연결해, 서버가 고른 값을 그대로 돌려줍니다.
-- 브라우저의 **WebSocket-over-HTTP/2(RFC 8441)** 는 종단 불가라 h2 서버가 광고하지 않도록 합니다(`cmd/proxy` 가 기동 시
-  `GODEBUG=http2xconnect=0` 로 1회 재실행 — x/net/http2 가 init 에서 env 를 읽으므로). 브라우저는 HTTP/1.1 WebSocket 으로 폴백해 정상 중계·감사됩니다.
-- 종단 후 평문을 분류합니다(HTTP 면 `ServeSniffed`). 클라이언트가 침묵하면 업스트림 TLS 를 연결해 `FirstSpeaker` 로 기다리므로
+- **클라이언트 레그의 TLS 하한은 1.0**(레거시 클라이언트도 가로챔)이나, 1.2 미만만 지원하면 h2 를 뺍니다(h2 는 1.2+ 필수; h2-over-1.1 은 깨짐).
+- 종단 후 평문을 분류합니다(HTTP 면 `ServeSniffed`). 클라이언트가 침묵하면 먼저 맺은 업스트림과 `FirstSpeaker` 로 기다리므로
   IMAPS 처럼 서버가 먼저 말하는 앱이 교착되지 않고, 늦게 보낸 HTTP 도 해석됩니다. HTTP 가 아니면 재암호화 중계하면서 각 방향의 평문 선행 바이트를
   **샘플링 로깅**(`relayOpaqueTLS`/`observeSplice`)합니다.
 - Root CA(`ca.crt`/`ca.key`)는 `--ca-dir` 에 영속화. 클라이언트가 이 CA 를 신뢰하면 경고 없음.
@@ -259,17 +273,30 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
     `pr.In` 에서 그대로 되돌립니다. 투명 프록시는 정책이 정한 것 말고는 요청을 바꾸지 않습니다.
   - **Transport = `auditRT`** 는 **매 요청 `store.Load().Pol` 로 현재 정책을 읽어** 정책/감사/변조를 수행합니다.
     따라서 핫 리로드가 keep-alive·h2 로 열린 연결에도 즉시 반영됩니다(연결 레벨 결정은 accept 시점 스냅샷 유지).
-    - `EvalHTTP` → block(403 페이지)/redirect(302) 합성 응답. Host 헤더와 TLS SNI 양쪽에 평가.
-    - `Accept-Encoding` 제거 → Transport 가 gzip 을 직접 요청·해제. 브라우저 응답도 평문으로 관찰·변조됩니다.
-      서버가 그래도 압축해 보내면(`response-encoded`) 손대지 않습니다. WebSocket 압축 확장 제안도 제거합니다.
+    - `EvalHTTP` → block(403 페이지)/redirect(302) 합성 응답. **Host(`:authority`) 기준**으로 평가합니다. TLS SNI 와 Host 가 다르면
+      (`policy.DomainFronted`) `domain-fronting` 경고를 남기고, `http.block_domain_fronting` 이면 `builtin:domain-fronting` 으로 차단합니다.
+    - **압축은 원본 그대로**(`encoding.go`, PRD §9.1): `Accept-Encoding` 을 바꾸지 않고 Transport 는 `DisableCompression` 입니다(켜 두면
+      스스로 gzip 을 요청해 몰래 풂). gzip·br·zstd 는 로깅용으로만 풉니다: 원본 앞부분을 모아 4KB 만 풀고(`bodySample`; zstd 블록 때문에 원본은
+      132KiB 까지), 스트림은 받은 만큼 풀어 새로 풀린 부분을 남깁니다(`encodedTap`). 디코더는 고루틴을 띄우지 않으며 zstd 창은 8MiB 로
+      제한합니다. 압축 폭탄은 필요한 만큼만 풀어 막습니다. WebSocket 압축 확장 제안은 계속 제거합니다.
     - `EvalHTTPModify` → 요청/응답 **헤더 set/remove** + **본문 치환**. 유한 본문(Content-Length 존재)은 2MiB 상한까지
-      버퍼링해 정확히 치환(정규식 포함), 초과분은 무변조 통과. **chunked/이벤트스트림은 `streamReplacer` 로 스트리밍 치환**
+      버퍼링해 정확히 치환(정규식 포함), 초과분은 무변조 통과. 인코딩된 본문은 풀어서 치환하고 같은 인코딩으로 다시 압축합니다(`rewriteBody`;
+      풀 수 없거나 풀린 크기가 상한을 넘으면 원본). 압축 스트림은 `recodingBody` 가 풀기 → 치환 → 압축 → 플러시를 읽는 쪽에서 끌어가며,
+      첫 출력 전에 풀기에 실패하면 원본을 그대로 보냅니다. 업스트림이 중간에 끊긴 오류는 EOF 로 바꾸지 않고 전달합니다.
+      **chunked/이벤트스트림은 `streamReplacer` 로 스트리밍 치환**
       (리터럴만, 경계 걸친 매치 처리, 즉시 플러시)하여 버퍼링 지연 없이 SSE 까지 변조 가능. **본문 없는 응답(HEAD·1xx·204·304)은 미변경**.
     - `Alt-Svc` 제거(`QUIC_MODE=block` 일 때) — 클라이언트의 h3 전환 차단.
-    - URL·메서드·헤더·상태·본문 일부를 JSON 감사 로깅. 헤더는 양 끝이 보낸 그대로(`reqHeaders` 는 `proxyHandler` 가 요청 컨텍스트에
+    - URL·메서드·헤더·상태·본문 앞부분(4KB)을 JSON 감사 로깅. 헤더는 양 끝이 보낸 그대로(`reqHeaders` 는 `proxyHandler` 가 요청 컨텍스트에
       담아 둔 클라이언트 원본, `respHeaders` 는 업스트림 원본, 이름 순) 남기고, 프록시가 바꾼 끝-대-끝 헤더는 `reqHeadersChanged`·
       `respHeadersChanged` 로 따로 남깁니다(hop-by-hop 제외). 모든 이벤트에 `src`(클라이언트 주소). 민감 헤더는 이름으로,
       경로 쿼리·본문·샘플은 `redactCreds`(폼/JSON/쿼리 자격증명)로 마스킹.
+- **WebSocket over HTTP/2**(RFC 8441, `wsh2.go`): `main()` 의 `EnableExtendedConnect` 가 `GODEBUG=http2xconnect=1` 로 한 번 re-exec 해
+  h2 서버가 `SETTINGS_ENABLE_CONNECT_PROTOCOL` 을 광고하게 합니다(x/net 은 기본으로 끄고 init 에서 env 를 읽음; PID 는 그대로). 테스트는
+  `TestMain` 이 같은 일을 합니다. Extended CONNECT 는 HTTP/1.1 Upgrade 형태(GET)로 바꿔 같은 `auditRT` 에 넘기므로 `websocket` 규칙·차단·
+  헤더 변조·프레임 로깅이 HTTP/1.1 과 같습니다(로그에 `extendedConnect:true`). 업스트림은 `websocketUpstream` 이 새 연결로 맺습니다:
+  업스트림이 h2 면 x/net 클라이언트로 Extended CONNECT 를 보내고, 서버가 광고하지 않으면 HTTP/1.1 Upgrade 로 바꿉니다. 응답은 어느 쪽이든
+  101 형태로 돌려주고 클라이언트에게는 200 으로 보냅니다. **x/net v0.33 클라이언트는 `:protocol` 을 일반 헤더 뒤에 보내기도 해(맵 순서) 서버가
+  거절하므로 v0.35 이상이 필요합니다.**
   - `FlushInterval=-1` 로 SSE 즉시 플러시, 101 응답은 본문을 `wsTap` 으로 감싸 프레임을 읽기만 합니다(하이재킹 유지).
     SSE 에 변조 규칙이 없으면 `sseTap`, 있으면 `streamReplacer` 가 읽는 대로 로깅합니다. 둘 다 상한이 있고 중계는 이들에 의존하지 않습니다.
 
@@ -278,16 +305,30 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   greeting 에서 `CLIENT_COMPRESS`·`ZSTD` 를 지워 압축을 협상하지 못하게 합니다(파싱 불가 + 감사 누락 방지).
 - `CLIENT_SSL` 이면 **양 레그를 각각 MITM**(클라이언트엔 발급 인증서로 `tls.Server`, 서버엔 `tls.Client`) 후 실제 핸드셰이크를 TLS 위에서 재독출.
   서버 레그는 호스트 이름을 검증할 수 없으므로(프로토콜에 이름이 없고 자동 생성 인증서에 IP 가 없음) 기본은 인증서 지문을 로깅하고,
-  `mysql.upstream_ca_file` 을 지정하면 체인만 검증합니다. `upstream_tls.insecure` 와 무관합니다. 클라이언트 레그는 HTTPS 와 같은 leaf 선택
-  (`CertForHello`)·호환 스위트를 씁니다. 서버 레그는 SSLRequest 뒤라 다시 연결해 재시도할 수 없으므로 호환 스위트를 처음부터 허용합니다
-  (Go 클라이언트는 자기 선호 순서로 제안하므로 최신 서버는 최신 스위트를 고름).
+  `mysql.upstream_ca_file` 을 지정하면 체인만 검증합니다. `upstream_tls.insecure` 와 무관합니다. 클라이언트 레그는 HTTPS 와 같은 leaf·호환
+  스위트를 씁니다. 서버 레그의 버전 하한은 HTTPS 와 같은 `upstream_tls.min_version` 입니다.
+  - **통과 판단은 프록시가 TLS 를 시작하기 전에** 합니다. 클라이언트는 이 연결의 greeting 에 든 scramble 로 인증하므로, 프록시가 서버
+    연결에서 TLS 를 한 번 시도하면 통과로 되돌릴 수 없습니다(다시 연결하면 scramble 이 달라짐). SSLRequest 를 서버에 넘긴 직후
+    ClientHello 를 미리 읽고(`PeekHello`), ECDSA·RSA leaf 를 모두 쓸 수 없는 클라이언트, 그리고 **업스트림 TLS 조건을 맞출 수 없는 서버**를
+    `Splice` 로 통과시킵니다. 서버 쪽은 `tlsprobe.go` 가 별도 연결(greeting → SSLRequest → TLS 핸드셰이크, 자격증명 없음, 5초)로
+    확인하며, 확정 결과만 (서버, 하한)별로 1시간 기억합니다(SSH `CheckUpstream` 과 같은 방식). `mysql` 차단 규칙이 걸릴 수 있는
+    서버(`MySQLRulesMayMatch`)는 통과시키지 않으므로 확인도 하지 않습니다.
+  - 그다음 **서버와 먼저** TLS 를 맺습니다. 실패하면 클라이언트와 TLS 를 마친 뒤 핸드셰이크 응답을 읽고 사유를 담은 ERR(1105)로
+    끝냅니다(`refuseUpstreamTLS`, `block`/`builtin:mysql-upstream-tls`). 비호환 실패는 결과 표에도 남겨 다음 연결의 판단에 씁니다.
+  - 서버 레그는 SSLRequest 뒤라 다시 연결해 재시도할 수 없으므로 호환 스위트를 처음부터 허용합니다
+    (Go 클라이언트는 자기 선호 순서로 제안하므로 최신 서버는 최신 스위트를 고름).
 - **길이 정수는 uint64 그대로 비교합니다.** 길이 인코딩 값(lenenc, 최대 2^64-1)을 `int` 로 먼저 바꾸면 2^63 이상이 음수가 되어 경계 검사를
   통과하고 슬라이싱에서 panic 이 납니다(인증 전 `parseHandshakeResponse`, `COM_STMT_EXECUTE` 문자열 파라미터에서 실제로 있었음).
   `val > uint64(len(b)-adv)` 로 먼저 거르고 나서 변환합니다. 이 파서들은 `FuzzDecoders`·`FuzzHandshakeResponse`·`FuzzGreeting` 로 퍼징합니다.
 - 인증 구간은 **바이트 단위 양방향 릴레이** — `mysql_native_password` 와 `caching_sha2_password`
-  (fast-auth 및 RSA 공개키 교환 full-auth 포함)를 모두 투명 통과.
+  (fast-auth 및 RSA 공개키 교환 full-auth 포함)를 모두 투명 통과. 로그의 인증 플러그인은 greeting·핸드셰이크 응답·AuthSwitchRequest 에서
+  읽습니다(인증 데이터는 해석·기록하지 않음).
+- **결과 감사**(`result.go`): 클라이언트 고루틴이 `COM_QUERY`·`STMT_PREPARE/EXECUTE/FETCH` 를 보내기 전에 `resultTracker.begin` 하고,
+  서버 고루틴이 응답을 **클라이언트에게 넘기기 전에** `observe` 합니다(넘긴 뒤면 다음 명령이 추적 대상을 바꿀 수 있음). OK/ERR/결과 집합,
+  `CLIENT_DEPRECATE_EOF`, 다중 결과, 커서, 16MiB 를 넘는 행, LOCAL INFILE 을 다루며 모델 밖의 응답은 기록만 포기합니다. 로그 전용이라
+  릴레이 바이트는 바꾸지 않습니다. `query_id` 로 쿼리 레코드와 잇습니다(`FuzzResultTracker`).
 - 커맨드 구간: `COM_QUERY`/`COM_STMT_PREPARE` 쿼리를 감사(자격증명 redaction)·차단(ERR 1148/42000)·
-  변조(재작성 후 패킷 재구성). 차단 시 걸린 규칙·걸린 부분·크기(`rule`·`match`·`sqlBytes`)를 로깅합니다. MySQL 8 클라이언트는
+  변조(재작성 후 패킷 재구성). 차단 시 걸린 규칙·걸린 부분·크기(`rule_id`·`pattern`·`match`·`sqlBytes`)를 로깅합니다. MySQL 8 클라이언트는
   `COM_QUERY` 앞에 query attributes 블록을 붙이므로 `splitQuery` 로 분리합니다(안 그러면 `^` 앵커 규칙이 무력화되고 로그가 오염됨).
   `COM_STMT_EXECUTE` 는 PREPARE_OK 에서 얻은 파라미터 수로 **바인딩 값을 디코딩**합니다 — 타입은 new-params-bound 인라인,
   **이전 실행에서 기억한 타입을 재사용**하는 반복 실행, query attributes 형식까지 (`stmtTable` 이 stmt 별 타입 보관), 전 구간
@@ -328,7 +369,9 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 - 감사/차단/변조: `exec` 명령 차단/재작성(+ 로그 시 인라인 자격증명 마스킹 `RedactCommand` —
   `mysql -p…`/`PGPASSWORD=…`/`--password …` 등), 채널 단위 차단(shell·subsystem·로컬/원격 포워딩과 목적지), `env` 값 redaction,
   **SFTP 서브시스템 스니퍼**가 open/remove/rename(`posix-rename@openssh.com` 포함)/mkdir 등 파일 연산을 파싱(open 은 pflags 로
-  `access` read/write 를 남겨 다운로드와 업로드를 구분). 차단은 채널에 메시지 +
+  `access` read/write 를 남겨 다운로드와 업로드를 구분). **전송량**은 요청(전달하기 전에 기록)과 서버 응답(`sessionOutput` 이 보여 줌)을
+  맞춰 핸들별로 더합니다: read 는 DATA 응답의 길이, write 는 성공 STATUS 를 받은 요청의 길이. close 응답이나 세션 종료 때 `ssh-sftp`/`close`
+  한 번을 남깁니다. 패킷은 앞부분만 모으고 데이터는 건너뛰며(`sftpFramer`), 핸들·대기 요청 표에는 상한이 있습니다. 차단은 채널에 메시지 +
   `exit-status` 로 정리(PuTTY 등 오류 없이 메시지 노출).
 - **대화형 입력 감사**(`shellGuard`, best-effort): 터미널이 있으면 Enter 전까지의 키 입력을 모으고, 완성·히스토리·커서 키를 쓴 줄은 서버 에코를 작은 터미널
   모델(`termLine`)로 재구성해 판단합니다. 일치하면 줄을 지우고(`Ctrl-E Ctrl-U`) 메시지를 보여 줍니다. 에코되지 않은 입력은 비밀번호로 보고 마스킹하며, 전체 화면 프로그램
@@ -343,7 +386,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   자신(로컬 주소의 같은 포트)이면 다이얼을 거절합니다(자기 자신으로의 재귀 방지). 업스트림 인증서는 TCP 경로와 같은
   `policy.VerifyUpstream` 으로 검증합니다.
 - **감사·정책은 TCP 경로와 같은 엔진**(`httpproxy.NewAuditTransport`)을 씁니다. 그래서 헤더·본문 샘플 로깅, 자격증명 마스킹,
-  `block`/`redirect`/변조, `Accept-Encoding` 처리가 h1/h2 와 동일합니다. h3 전용으로는 연결 레벨 ACL(`aclRT`, authority·SNI 기준)을
+  `block`/`redirect`/변조, 압축 처리와 SNI≠Host 검사가 h1/h2 와 동일합니다. h3 전용으로는 연결 레벨 ACL(`aclRT`, authority·SNI 기준)을
   앞에 둡니다. 업스트림 다이얼에는 내부망 보호도 적용합니다. 클라이언트가 authority 에 내부 주소를 적어 프록시를 통해
   내부망에 닿을 수 있기 때문입니다. 차단은 HTML 차단 페이지로 응답합니다.
 - 기본값 `block`(REJECT + Alt-Svc 제거)·`passthrough` 와 3-way 선택. 기본이 block 이라 미검증 mitm
@@ -379,11 +422,12 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   `EvalSSHLine`) 그 프로토콜의 규칙을 순서대로 보고 처음 일치한 enforce 규칙을 적용합니다. monitor 규칙은 `Verdict.Monitored` 에 담고 평가를
   계속합니다. `Verdict.LogKV` 가 감사의 `action`·`rule_id` 입니다.
   - HTTP 경로는 원문과 정규형(`CanonicalPath`: `\` → `/`, 퍼센트 디코딩 최대 3회, `//`·`.`·`..` 해소) 양쪽에 평가하고, 호스트는 소문자화·포트/끝 점
-    제거 후 비교합니다. 정규화는 매칭 전용이며 요청은 그대로 전달합니다. Host 와 SNI 평가는 `Merge` 로 합칩니다(어느 쪽이든 차단이면 차단).
+    제거 후 비교합니다. 정규화는 매칭 전용이며 요청은 그대로 전달합니다. HTTP 규칙은 Host 만 평가합니다(SNI 는 `tls` 연결 규칙과 자동 통과
+    제외 판단에 씀).
   - MySQL `query_regex` 는 원문과 `NormalizeSQL` 형태에, `command` 는 정규화한 각 문장의 첫 키워드에 적용합니다.
 - **변조**(`modify`): 일치하는 항목을 모두 병합합니다(접근 제어가 아님).
-- **대상 선별**(`intercept`): `only`/`bypass`(`bypass` 우선) + `auto_bypass`. 자동 학습은 원인이 서버면 모든 클라이언트, 클라이언트의 인증서
-  거부면 그 클라이언트에만(그리고 CA 신뢰가 확인된 클라이언트만) 적용하고, HTTP 규칙 대상 호스트에는 적용하지 않으며, 리로드 때 비웁니다(§6.1).
+- **대상 선별**(`intercept`, 정책 파일): `only`/`bypass`(`bypass` 우선) + `auto_bypass`. 예전 위치(proxy.yaml)도 받되 경고하고, 두 곳에 다
+  있으면 거부합니다. 자동 학습은 (피어, SNI) 단위 1시간이며, HTTP 규칙 대상 호스트에는 적용하지 않고, 리로드 때 비웁니다(§6.1).
 - **redaction**: SQL 자격증명·SSH 민감 env·셸 인라인 자격증명을 내장 패턴으로 마스킹.
 - **핫 리로드**: `SIGHUP` → `BuildSnapshot` 재컴파일 → 성공 시 `Store.Store` 로 원자 교체하고 `VPN_GUARD`·`VPN_ACL`·로그 설정 갱신,
   실패 시 **기존 정책 유지**(운영 중 실수로 감사가 꺼지지 않음).
@@ -439,7 +483,8 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 | 불변 스냅샷 + atomic 교체 | 락 없는 핫 리로드, 진행 중 연결 일관성. |
 | 비-HTTP TLS opaque relay | 감청 구조 유지하되 미지원 앱 파싱 생략으로 가용성 확보. |
 | QUIC 기본 block | 완전 종단 MITM 의 인프라 리스크를 피하면서 트래픽을 감청 가능한 경로로 유도. mitm 은 opt-in. |
-| `Accept-Encoding` 제거 | br·zstd 디코더 의존성 없이 모든 브라우저 응답을 평문으로 처리. 터널 구간 대역폭과 맞바꿈. |
+| 압축은 원본 전달, 로깅·변조 때만 디코딩 | PRD §9.1. 요청을 바꾸지 않고 터널 구간도 압축을 유지. 대가는 br·zstd 의존성(`andybalholm/brotli`, `klauspost/compress`). |
+| ALPN 은 업스트림 선행 핸드셰이크로 결정 | PRD §8.2. 양쪽 HTTP 버전이 같음(h2 클라이언트·h1 서버 불일치로 WebSocket 등이 깨지지 않음). |
 | 패킷 소켓 + 방화벽(비 TCP) | 커널 모듈(TPROXY·NFQUEUE) 의존 없이 동작하고, 실패해도 포워딩에 영향 없음. |
 | 모르는 필드 거절 + last-known-good | 오타가 조용히 전체 차단이나 규칙 해제로 이어지지 않게 함. |
 | IPv6 는 항상 터널로, 출구가 없으면 즉시 거부 | `::/0` 을 빼면 v6 가 감사 밖으로 새고, v6 를 종단하면 브라우저가 멈춤. SYN 단계 거부는 둘 다 피함. |
@@ -448,7 +493,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 | ReverseProxy 는 `Rewrite` | `Director` 는 `X-Forwarded-For` 를 몰래 붙여 VPN 내부 주소를 노출하고 요청을 정책 밖에서 바꿈. |
 | 차단 응답은 탐지한 프로토콜의 형식으로 | HTTP 가 아닌 클라이언트에 HTTP 403 은 깨진 데이터일 뿐. 서버-우선 텍스트 프로토콜은 거부 인사말, 나머지는 RST. |
 | MITM 불가 TLS 자동 통과(autoBypass) | 피닝·mTLS 앱을 수동 등록 없이도 살리되, HTTP 규칙 대상 호스트는 제외해 정책 회피를 막음. |
-| 자동 통과의 범위는 원인별(서버=전역, 클라이언트 거부=그 피어만, CA 신뢰 확인 후) | CA 미설치 기기 하나가 모든 사용자의 감청을 몇 시간씩 끄던 문제 방지. CA 미설치는 오류로 드러나야 설치로 이어짐. |
+| 자동 통과는 (피어, SNI) 1시간, 인증서 거부는 CA 신뢰 확인 후 | PRD §7.2. CA 미설치 기기 하나가 감청을 끄던 문제 방지. CA 미설치는 오류로 드러나야 설치로 이어짐. |
 | 내부망 보호는 TCP(디스패처)와 UDP·ICMP(방화벽) 양쪽, 허용은 RETURN | TCP 는 REDIRECT 되어 FORWARD 를 거치지 않음. RETURN 이라야 허용 대상에도 정책이 적용됨. |
 | 접속 설정은 상태 파일 + `ctl provision` | 환경 변수로 두면 값이 바뀔 때 컨테이너가 다시 만들어져 모든 세션이 끊김. |
 | monitor 규칙은 평가를 멈추지 않음 | dry-run 규칙을 추가하는 것만으로 아래의 차단 규칙이 꺼지면 안 됨. |
@@ -456,7 +501,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 | SSH 호스트 키는 고정 하나 + 업스트림 TOFU | 사용자가 공개된 fingerprint 를 한 번만 신뢰(PRD §4.3). 사라지는 "실제 서버 키 변경" 신호는 프록시가 TOFU 로 경고·차단. |
 | 캐시·연결 상한(cert LRU, PROXY_MAX_CONNS, host-key) | 클라이언트가 좌우하는 자원 증가를 막아 메모리·goroutine 을 묶음. |
 | 연결 단위 panic 격리 + 파서 퍼징 | 파서 결함 하나(실제로 인증 전 MySQL 길이 오버플로가 있었음)가 모든 사용자의 터널을 끊지 않게 함. |
-| 레거시 TLS: RSA leaf 는 필요할 때만, 레거시 스위트는 필요한 서버에만 | 가용성(레거시 상대 유지)과 최신 상대의 보안 수준을 함께 지킴. 끝내 안 되면 통과로 학습. |
+| 레거시 TLS: ECDSA 불가 클라이언트에는 RSA leaf, 레거시 스위트는 필요한 서버에만 | 암호 스위트를 골라 감사를 피할 수 없게 함(PRD §8.1). RSA 키는 필요할 때만 만듦. 가용성과 최신 상대의 보안 수준을 함께 지킴. |
 | 기기별 WireGuard 피어 + 감사의 `peer` | 같은 키 공유는 세션 충돌을 부르고 감사 귀속을 불가능하게 함. |
 
 ---
@@ -469,19 +514,20 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   SSH(OpenSSH 와 같은 순서로 동작하는 인프로세스 서버로 세션 종료·half-close·차단·입력 감사, MITM 가능 여부 확인·고정 호스트 키·
   업스트림 TOFU·에이전트/X11 릴레이와 차단), `wgpeer`·`dnsproxy`·`netguard`·`portal`, `nontcp`(패킷 파싱·흐름·규칙 생성),
   `transparent`(prefix 재생·먼저 말하는 쪽·ClientHello·half-close·RST·응답 후 닫기·바이트 계수),
-  `tlsmitm`(leaf LRU 상한), httpproxy 경로(변조·압축·Alt-Svc·차단페이지·SSE·WebSocket·h2c·CONNECT·서버-우선 TLS·ALPN·전달 헤더 무변경·
-  헤더 감사·비-HTTP TLS 차단 응답·업스트림 신뢰·자동 통과의 범위와 CA 신뢰 조건·레거시 TLS 클라이언트/서버·h2 금지 스위트), `refusal`(거부 인사말),
+  `tlsmitm`(leaf 키·유효기간·SAN·재발급·LRU 상한), httpproxy 경로(변조·압축 보존/재인코딩·압축 폭탄·Alt-Svc·차단페이지·SSE·WebSocket(h1·h2·
+  h2c)·h2c·CONNECT·서버-우선 TLS·업스트림 ALPN 반영·전달 헤더 무변경·SNI≠Host·헤더 감사·비-HTTP TLS 차단 응답·업스트림 신뢰·TLS 하한·
+  자동 통과(피어·만료·ECH 클라이언트)·레거시 TLS 클라이언트/서버·h2 금지 스위트), `refusal`(거부 인사말),
   `quicproxy`(자기 자신 판별·감사 동등성), `audit`(공통 필드·로테이션), `safe`(panic 격리), `cmd/proxy`(자기 자신 판별·accept 백오프·연결 상한·폐기 세션 종료·ctl)를 다룹니다.
   클라이언트·서버 바이트를 해석하는 파서는 `Fuzz*` 퍼징 대상(시드는 평소 테스트에서 실행, `-fuzz` 로 확장)을 둡니다:
-  detect·nontcp·DNS 메시지·policy 매처·MySQL 디코더/핸드셰이크/greeting·SFTP·대화형 입력·WebSocket 프레임·자격증명 마스킹.
+  detect·nontcp·DNS 메시지·policy 매처·MySQL 디코더/핸드셰이크/greeting/결과·SFTP·대화형 입력·WebSocket 프레임·자격증명 마스킹·본문 디코딩.
 - **한계**: QUIC 종단 MITM 은 opt-in·best-effort(연결 마이그레이션 등 범위 밖, 업스트림은 authority 다이얼),
   IPv6 외부 egress 는 opt-in 오버레이 + 호스트 v6 지원에 의존, SSH 공개키 MITM 불가(패스워드·keyboard-
   interactive 지원, 공개키 전용 서버는 passthrough, 서버의 인증 방식은 사용자를 알기 전에 `root` 로 물어 `Match User` 서버는 판정이 어긋날 수 있음),
   SSH 대화형 입력 필터는 best-effort, 토큰 중간에서 5초 넘게 멈춘 첫 줄은 passthrough(가용성 우선),
-  MITM TLS 하한 1.0(h2 는 1.2+에서만), 전송 중 UDP/443 은 block 모드에서 비-QUIC 서비스도 차단, 투명 인터셉트라 닫힌 포트가 열린 듯 보임,
+  클라이언트 레그 TLS 하한 1.0(h2 는 1.2+에서만), HTTP 규칙으로 차단할 요청도 업스트림 핸드셰이크는 함, 전송 중 UDP/443 은 block 모드에서 비-QUIC 서비스도 차단, 투명 인터셉트라 닫힌 포트가 열린 듯 보임,
   IPv6 는 항상 터널로 받되 외부 경로가 있을 때만 가로채고 없으면 즉시 거부(클라이언트는 IPv4 로 폴백),
   QUIC 모드는 부팅 시 결정(`QUIC_MODE` 환경변수 → `BLOCK_QUIC` → proxy.yaml `quic_mode` → block); h3 mitm 은 원 IP 미복원으로 IP ACL·bypass 불가(SNI·포트는 적용),
   MySQL 은 `max_query_bytes`(기본 64 MiB) 초과 쿼리를 무검사 릴레이(차단 규칙 미적용, `inspected:false` 로깅),
-  SSH 호스트 키가 하나라 서버 구분·키 변경 감지는 프록시의 TOFU 에 의존, HTTP SNI/Host 불일치 경고 이벤트는 없음(두 이름 모두에 규칙 적용),
+  SSH 호스트 키가 하나라 서버 구분·키 변경 감지는 프록시의 TOFU 에 의존,
   레거시 스위트는 그것 없이는 맺을 수 없는 업스트림에만 쓰며(순방향 비밀성 없음은 서버의 한계), 피어는 최대 253 개,
   동시 연결은 `PROXY_MAX_CONNS`(기본 8192) 로 상한(초과 시 새 연결 종료).

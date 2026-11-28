@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -199,4 +200,20 @@ func execCommentHeader(s string) int {
 		n++
 	}
 	return n
+}
+
+// DomainFronted 는 TLS SNI 와 HTTP Host(:authority)가 다른 이름을 가리키는지(도메인 프론팅) 알려
+// 줍니다. 대소문자, 끝의 점, 포트는 무시합니다. SNI 가 없거나(IP 직접 접속) Host 가 IP 리터럴이면
+// 비교할 이름이 없으므로 불일치로 보지 않습니다(PRD §6.3).
+func DomainFronted(sni, host string) bool {
+	s, h := normalizeHost(sni), normalizeHost(host)
+	if s == "" || h == "" || isIPLiteral(s) || isIPLiteral(h) {
+		return false
+	}
+	return s != h
+}
+
+func isIPLiteral(s string) bool {
+	_, err := netip.ParseAddr(s)
+	return err == nil
 }

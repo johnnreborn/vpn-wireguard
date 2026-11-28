@@ -8,15 +8,14 @@ upstream_tls:
   insecure: false       # true 면 모든 업스트림 인증서 검증을 끕니다(랩 전용)
   ca_file: ""           # 사내 CA 번들(PEM). 시스템 루트에 더해 신뢰합니다
   insecure_hosts: []    # 검증을 건너뛸 호스트만 나열합니다
+  min_version: "1.2"    # 업스트림 TLS 하한. TLS 1.0/1.1 만 지원하는 서버가 있을 때만 "1.0"·"1.1" 로 낮춥니다
+
+http:
+  block_domain_fronting: false  # TLS SNI 와 Host 가 다른 요청을 차단할지(기본: 경고만)
 
 detection:
   sniff_timeout_ms: 600
   client_first_ports: [80, 443, 8000, 8080, 8443]
-
-intercept:
-  only: []
-  bypass: []            # 예: [{sni: "*.bank.example"}, {cidr: "203.0.113.0/24"}]
-  auto_bypass: true     # 인증서 피닝·mTLS 목적지를 자동으로 통과시킵니다
 
 # 터널 안 DNS 리졸버(10.13.13.1:53)가 질의를 전달할 업스트림입니다.
 dns:

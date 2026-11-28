@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,17 +57,39 @@ const protocol41 = 0x00000200 | 0x00008000
 // fakeServer 는 서버 쪽을 연기합니다. greeting, 선택적 TLS, 인증 OK 를 거친 뒤 모든
 // 명령에 OK 로 응답하고, 받은 원시 명령 패킷을 보고합니다.
 func fakeServer(t *testing.T, caps uint32, cert *tls.Certificate, got chan<- []byte) string {
+	var conf *tls.Config
+	if cert != nil {
+		conf = &tls.Config{Certificates: []tls.Certificate{*cert}}
+	}
+	addr, _ := fakeServerTLS(t, caps, conf, got)
+	return addr
+}
+
+// fakeServerTLS 는 TLS 설정을 정할 수 있는 fakeServer 입니다. 연결마다 따로 응답하며(프록시의 TLS 확인
+// 연결도 받음), 받은 연결 수를 함께 돌려줍니다.
+func fakeServerTLS(t *testing.T, caps uint32, conf *tls.Config, got chan<- []byte) (string, *atomic.Int32) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
+	var accepted atomic.Int32
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go serveFake(c, caps, conf, got)
 		}
+	}()
+	return ln.Addr().String(), &accepted
+}
+
+func serveFake(c net.Conn, caps uint32, conf *tls.Config, got chan<- []byte) {
+	{
 		defer c.Close()
 		if err := writePacket(c, 0, greeting(uint16(caps), uint16(caps>>16))); err != nil {
 			return
@@ -77,7 +100,7 @@ func fakeServer(t *testing.T, caps uint32, cert *tls.Certificate, got chan<- []b
 		}
 		var conn net.Conn = c
 		if binary.LittleEndian.Uint32(resp)&clientSSL != 0 && len(resp) <= 36 {
-			tc := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{*cert}})
+			tc := tls.Server(c, conf)
 			if err := tc.Handshake(); err != nil {
 				return
 			}
@@ -107,8 +130,7 @@ func fakeServer(t *testing.T, caps uint32, cert *tls.Certificate, got chan<- []b
 				return
 			}
 		}
-	}()
-	return ln.Addr().String()
+	}
 }
 
 type harness struct {
@@ -199,7 +221,7 @@ func TestTLSWorksAgainstSelfSignedServerByDefault(t *testing.T) {
 // CA 가 설정되어 있으면 신뢰할 수 없는 서버 인증서는 거부되어야 합니다.
 func TestUpstreamCAFileRejectsUntrustedServer(t *testing.T) {
 	roots := x509.NewCertPool() // 서버가 제시하는 어떤 것도 신뢰하지 않음
-	conf := upstreamTLSConfig("10.13.13.2:5000", netip.MustParseAddrPort("127.0.0.1:3306"), roots)
+	conf := upstreamTLSConfig("10.13.13.2:5000", netip.MustParseAddrPort("127.0.0.1:3306"), roots, tls.VersionTLS12)
 	cert := selfSigned(t)
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {

@@ -156,7 +156,7 @@ func TestFirstSpeakerEOFWithoutData(t *testing.T) {
 	}
 }
 
-func TestPeekClientHello(t *testing.T) {
+func TestPeekHello(t *testing.T) {
 	cli, srv := tcpPair(t)
 	defer cli.Close()
 	defer srv.Close()
@@ -164,9 +164,9 @@ func TestPeekClientHello(t *testing.T) {
 	go func() {
 		_ = tls.Client(cli, &tls.Config{ServerName: "peek.example.com", InsecureSkipVerify: true}).Handshake()
 	}()
-	sni, wrapped := PeekClientHello(srv, 2*time.Second)
-	if sni != "peek.example.com" {
-		t.Fatalf("sni=%q", sni)
+	hello, wrapped := PeekHello(srv, 2*time.Second)
+	if hello == nil || hello.ServerName != "peek.example.com" {
+		t.Fatalf("hello=%+v", hello)
 	}
 	// hello 는 처음부터 여전히 읽을 수 있어야 하고, 상대는 아무것도 받지 않았어야 합니다.
 	// alert 가 새어 나갔다면 위의 핸드셰이크가 실패했을 것입니다.
@@ -176,14 +176,14 @@ func TestPeekClientHello(t *testing.T) {
 	}
 }
 
-func TestPeekClientHelloGarbageIsReplayed(t *testing.T) {
+func TestPeekHelloGarbageIsReplayed(t *testing.T) {
 	cli, srv := tcpPair(t)
 	defer cli.Close()
 	defer srv.Close()
 	_, _ = cli.Write([]byte("\x16not really tls"))
-	sni, wrapped := PeekClientHello(srv, time.Second)
-	if sni != "" {
-		t.Fatalf("sni=%q", sni)
+	hello, wrapped := PeekHello(srv, time.Second)
+	if hello != nil {
+		t.Fatalf("hello=%+v", hello)
 	}
 	b := make([]byte, 15)
 	if _, err := io.ReadFull(wrapped, b); err != nil || string(b) != "\x16not really tls" {
