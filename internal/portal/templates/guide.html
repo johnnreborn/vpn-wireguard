@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPN 감사 프록시 - Root CA 설치 안내</title>
+{{template "style"}}
+</head>
+<body>
+<h1>Root CA 설치 안내</h1>
+<p class="warn">이 VPN 은 트래픽을 <strong>감사</strong>합니다. 아래 Root CA 를 신뢰하면 프록시가 TLS 통신 내용을
+복호화해 기록할 수 있습니다. 감사에 동의한 단말에만 설치하고, VPN 을 더 쓰지 않으면 삭제하세요.</p>
+
+<h2>1. 인증서 내려받기</h2>
+<p>
+<a class="button" href="/proxy-root-ca.crt">proxy-root-ca.crt (PEM)</a>
+<a class="button" href="/proxy-root-ca.cer">proxy-root-ca.cer (DER)</a>
+</p>
+<p>SHA-256 지문: <code>{{.CAFingerprint}}</code></p>
+
+<h2>2. 운영체제별 설치</h2>
+
+<h3>Windows</h3>
+<ol>
+<li><code>proxy-root-ca.cer</code> 파일을 두 번 클릭하고 <strong>인증서 설치</strong>를 누릅니다.</li>
+<li>저장 위치로 <strong>로컬 컴퓨터</strong>를 고릅니다.</li>
+<li><strong>모든 인증서를 다음 저장소에 저장</strong> → <strong>신뢰할 수 있는 루트 인증 기관</strong>을 고르고 마칩니다.</li>
+<li>VPN 밖으로 새는 트래픽을 막으려면 WireGuard 터널 편집 화면에서 <strong>Block untunneled traffic (kill-switch)</strong> 를 켭니다.</li>
+</ol>
+
+<h3>macOS</h3>
+<ol>
+<li><code>proxy-root-ca.crt</code> 를 두 번 클릭해 <strong>키체인 접근</strong>의 <strong>시스템</strong> 키체인에 추가합니다.</li>
+<li>추가한 인증서를 두 번 클릭 → <strong>신뢰</strong> → <strong>이 인증서 사용 시: 항상 신뢰</strong>.</li>
+</ol>
+
+<h3>iOS / iPadOS</h3>
+<ol>
+<li>Safari 로 이 페이지를 열어 <code>proxy-root-ca.cer</code> 를 내려받고 프로파일 설치를 허용합니다.</li>
+<li><strong>설정 → 일반 → VPN 및 기기 관리</strong>에서 내려받은 프로파일을 설치합니다.</li>
+<li><strong>설정 → 일반 → 정보 → 인증서 신뢰 설정</strong>에서 이 Root CA 의 전체 신뢰를 켭니다.</li>
+</ol>
+
+<h3>Android</h3>
+<ol>
+<li><code>proxy-root-ca.cer</code> 를 내려받습니다.</li>
+<li><strong>설정 → 보안 → 암호화 및 사용자 인증 정보 → 인증서 설치 → CA 인증서</strong>에서 파일을 고릅니다(제조사에 따라 메뉴 이름이 다릅니다).</li>
+<li>Android 7 이상의 앱은 기본적으로 사용자 CA 를 신뢰하지 않습니다. 그런 앱의 연결은 자동으로 통과(bypass)합니다.</li>
+</ol>
+
+<h3>Linux</h3>
+<p>Debian / Ubuntu:</p>
+<p><code>sudo cp proxy-root-ca.crt /usr/local/share/ca-certificates/ &amp;&amp; sudo update-ca-certificates</code></p>
+<p>Fedora / RHEL:</p>
+<p><code>sudo cp proxy-root-ca.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust</code></p>
+<p>Firefox 는 자체 저장소를 씁니다: <strong>설정 → 개인 정보 및 보안 → 인증서 보기 → 인증 기관 → 가져오기</strong>.</p>
+
+<h2>3. SSH 호스트 키</h2>
+<p>프록시를 거치는 SSH 접속에서는 모든 서버에 대해 프록시의 호스트 키(Ed25519) 하나가 제시됩니다. 첫 접속의 호스트 키
+확인 창에서 아래 지문과 같은지 확인하고 신뢰하세요.</p>
+<ul>
+<li>SHA256: <code>{{.SSHFingerprint}}</code></li>
+<li>MD5: <code>{{.SSHMD5}}</code></li>
+</ul>
+<p>그 서버의 키를 이미 <code>known_hosts</code>(또는 PuTTY 의 저장된 키)에 둔 단말에는 키 불일치 경고가 뜹니다. 평가 전에
+해당 항목을 지우세요: <code>ssh-keygen -R 서버주소</code> (포트가 22 가 아니면 <code>ssh-keygen -R '[서버주소]:포트'</code>).</p>
+</body>
+</html>

@@ -1,0 +1,67 @@
+# 접근 제어 정책입니다. 규칙은 위에서 아래로 평가하며 처음 일치한 enforce 규칙을 적용합니다.
+# 일치하는 규칙이 없으면 허용합니다. 모든 트래픽은 규칙과 관계없이 감사 로그에 남습니다.
+#
+#   protocol : any | tcp | udp | tls | http | websocket | mysql | ssh
+#   action   : allow | deny | block_page(HTTP) | redirect(HTTP, 302/307)
+#   mode     : enforce(기본) | monitor(차단하지 않고 "차단되었을 것"만 기록)
+#
+# 검증:     docker compose exec vpn-proxy vpnproxy --check
+# 핫 리로드: docker compose kill -s HUP vpn-proxy
+version: 1
+default: allow
+
+rules:
+  - id: block-telnet
+    protocol: any
+    match: { port: [23] }
+    action: { type: deny, message: "Telnet is blocked by the VPN audit policy." }
+
+  - id: block-test-net
+    protocol: any
+    match: { cidr: "192.0.2.0/24" }
+    action: { type: deny, message: "Destination blocked by the VPN audit policy." }
+
+  - id: block-example-admin
+    protocol: http
+    match: { host: "*.example.com", path_prefix: "/admin" }
+    action: { type: block_page, status: 403, message: "Access to /admin is blocked by the VPN audit policy." }
+
+  - id: redirect-blocked-test
+    protocol: http
+    match: { host: "blocked.test" }
+    action: { type: redirect, status: 302, location: "http://neverssl.com/" }
+
+  - id: mysql-no-drop-table
+    protocol: mysql
+    match: { query_regex: "(?i)\\bDROP\\s+TABLE\\b" }
+    action: { type: deny, message: "DROP TABLE is blocked by the VPN audit policy." }
+
+  - id: mysql-no-delete-users
+    protocol: mysql
+    match: { query_regex: "(?i)\\bDELETE\\s+FROM\\s+users\\b" }
+    action: { type: deny, message: "Deleting from users is blocked by the VPN audit policy." }
+
+  # exec 명령과 대화형 셸에 입력한 줄에 적용합니다(셸 입력 감사는 best-effort).
+  - id: ssh-no-echo
+    protocol: ssh
+    match: { command_regex: "(?i)echo(\\s+.*|\\s*$)" }
+    action: { type: deny, message: "Command blocked by VPN audit policy" }
+
+  # 예시(주석 해제해서 사용):
+  # - id: no-remote-forward
+  #   protocol: ssh
+  #   match: { channel: [tcpip-forward] }
+  #   action: { type: deny, message: "원격 포트 포워딩은 허용되지 않습니다" }
+  # - id: no-drop-in-prod
+  #   protocol: mysql
+  #   match: { server: "10.0.5.10:3306", command: [DROP, TRUNCATE] }
+  #   action: { type: deny, message: "정책에 의해 차단된 쿼리입니다" }
+  #   mode: monitor
+
+# 전송 중 변조입니다. 접근 제어가 아니므로 일치하는 항목을 모두 적용합니다.
+modify:
+  http:
+    - host: "*"
+      set_response_headers: { X-VPN-Audit: "observed" }
+  mysql_query: []
+  ssh_exec: []

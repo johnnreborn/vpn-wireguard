@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VPN 감사 프록시 - 관리 화면</title>
+{{template "style"}}
+</head>
+<body>
+<h1>관리 화면</h1>
+<p>읽기 전용입니다. 새로 고침하면 갱신됩니다. 피어 폐기·재발급은 서버에서 <code>./run.sh revoke &lt;피어&gt;</code> 로 합니다.</p>
+
+<h2>피어</h2>
+<div class="scroll"><table>
+<tr><th>이름</th><th>터널 주소</th><th>공개키</th><th>상태</th><th>Endpoint</th><th>마지막 핸드셰이크</th><th>받음</th><th>보냄</th></tr>
+{{range .Peers}}<tr><td>{{.Name}}</td><td>{{.Address}}</td><td><code>{{.PublicKey}}</code></td><td>{{.State}}</td><td>{{.Endpoint}}</td><td>{{since .LastHandshake}}</td><td>{{.RxBytes}}</td><td>{{.TxBytes}}</td></tr>
+{{end}}</table></div>
+
+<h2>진행 중인 TCP 세션 ({{.ActiveFlows}})</h2>
+<div class="scroll"><table>
+<tr><th>flow_id</th><th>출발지</th><th>목적지</th><th>프로토콜</th><th>host</th><th>action</th><th>rule_id</th><th>시작</th></tr>
+{{range .Flows}}<tr><td>{{.ID}}</td><td>{{.Src}}</td><td>{{.Dst}}</td><td>{{.Proto}}</td><td>{{.Host}}</td><td>{{.Action}}</td><td>{{.RuleID}}</td><td>{{since .Start}}</td></tr>
+{{end}}</table></div>
+
+<h2>정책 규칙 (위에서 아래로 평가)</h2>
+<div class="scroll"><table>
+<tr><th>id</th><th>protocol</th><th>action</th><th>mode</th><th>줄</th></tr>
+{{range .Rules}}<tr><td>{{.ID}}</td><td>{{.Protocol}}</td><td>{{.Action}}</td><td>{{.Mode}}</td><td>{{.Line}}</td></tr>
+{{end}}</table></div>
+
+<h2>최근 감사 이벤트</h2>
+<div class="scroll"><table>
+<tr><th>시각</th><th>proto</th><th>event</th><th>peer</th><th>src</th><th>dst</th><th>host</th><th>action</th><th>rule_id</th></tr>
+{{range .Events}}<tr><td>{{clock .Time}}</td><td>{{.Proto}}</td><td>{{.Event}}</td><td>{{.Peer}}</td><td>{{.Src}}</td><td>{{.Dst}}</td><td>{{.Host}}</td><td>{{.Action}}</td><td>{{.Rule}}</td></tr>
+{{end}}</table></div>
+</body>
+</html>

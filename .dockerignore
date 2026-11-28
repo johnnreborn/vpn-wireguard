@@ -1,0 +1,21 @@
+# 빌드 컨텍스트에는 Go 소스와 docker/ 만 필요합니다.
+# 키·설정 산출물은 개인키를 담으므로 이미지(빌드 레이어 포함)에 절대 들어가면 안 됩니다.
+wg-config
+clients
+certs
+logs
+*.key
+*.pem
+.env
+
+# 실행 중에 바뀌는 설정과 문서는 이미지에 영향을 주지 않아야 합니다. 그래야 설정만 고치고
+# run.sh 를 다시 실행해도 컨테이너가 다시 만들어지지 않고 접속 중인 세션이 유지됩니다.
+config
+docs
+*.md
+run.sh
+docker-compose*.yml
+
+proxy
+.git
+.claude

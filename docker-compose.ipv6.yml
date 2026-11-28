@@ -1,0 +1,27 @@
+# Opt-in IPv6 overlay. Compose with the base file to give the audit network a
+# full IPv6 datapath (ULA subnet). Only use this on hosts where Docker IPv6 /
+# ip6tables is available — otherwise the base (IPv4-only) file keeps ./run.sh
+# working regardless.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ipv6.yml up -d
+#
+# Without this overlay the client still routes IPv6 into the tunnel and the
+# entrypoint refuses it (clients fall back to IPv4). With it, the container gets a
+# v6 default route, so the entrypoint intercepts tunnel IPv6 exactly like IPv4.
+services:
+  vpn-proxy:
+    # Enable IPv6 forwarding at container creation. The entrypoint also tries this
+    # with `sysctl -w`, but that write is unreliable in some sandboxes; without it
+    # forwarded UDP/ICMPv6 (DNS, ping) is dropped even though v6 TCP works.
+    sysctls:
+      - net.ipv6.conf.all.forwarding=1
+    networks:
+      auditnet:
+
+networks:
+  auditnet:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+        - subnet: fd28:28:28::/64

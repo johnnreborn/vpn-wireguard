@@ -1,0 +1,102 @@
+services:
+  vpn-proxy:
+    build:
+      context: .
+    image: vpn-audit-proxy
+    container_name: vpn-audit-proxy
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      - "${WG_PORT:-51820}:${WG_PORT:-51820}/udp"
+    environment:
+      WG_PORT: "${WG_PORT:-51820}"
+      # Output files are owned by the user who ran run.sh, so 0600 client configs
+      # are readable without sudo. -1 leaves them owned by root.
+      HOST_UID: "${HOST_UID:--1}"
+      HOST_GID: "${HOST_GID:--1}"
+      PROXY_UPSTREAM_INSECURE: "${PROXY_UPSTREAM_INSECURE:-0}"
+      # QUIC/HTTP3: block (default) | mitm | passthrough. Leave both unset to take
+      # the mode from config/proxy.yaml "quic_mode"; QUIC_MODE here overrides it.
+      QUIC_MODE: "${QUIC_MODE:-}"
+      BLOCK_QUIC: "${BLOCK_QUIC:-}"
+      # Admin page password. Unset: generated once and written to clients/admin-password.txt.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+    # Peer count, endpoint and MTU are deliberately not environment variables:
+    # changing them would recreate the container and cut every session. run.sh
+    # applies them to the running proxy instead.
+    volumes:
+      - ./wg-config:/config # private state: keys, CA key, SSH host key
+      - ./clients:/clients # client configs and QR codes (contain private keys)
+      - ./certs:/certs # public root CA certificate
+      - ./logs:/logs # audit log (JSON Lines)
+      # The directory rather than the file: editors that save by renaming would
+      # replace the file on the host while a file mount kept showing the old one,
+      # and a policy reload would "succeed" with stale rules.
+      - ./config:/etc/vpnproxy:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/vpnproxy.ready && vpnproxy ctl health"]
+      interval: 3s
+      timeout: 15s
+      retries: 5
+      start_period: 90s
+    # docker logs 도 크기 기준으로 로테이션합니다.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      auditnet:
+    restart: unless-stopped
+
+  # ---- Optional demo backends (enable with:  docker compose --profile demo up -d)
+  # Reachable from a connected VPN client at the static IPs below, so you can
+  # exercise MySQL/SSH interception against controlled targets. They are listed in
+  # config/proxy.yaml internal_network.allow; other internal addresses are blocked.
+  demo-mysql:
+    image: mysql:8.0
+    container_name: demo-mysql
+    profiles: ["demo"]
+    command: ["--default-authentication-plugin=caching_sha2_password"]
+    environment:
+      MYSQL_ROOT_PASSWORD: "rootpw"
+      MYSQL_DATABASE: "demo"
+      MYSQL_USER: "auditor"
+      MYSQL_PASSWORD: "auditpw"
+    networks:
+      auditnet:
+        ipv4_address: 172.28.0.11
+    restart: unless-stopped
+
+  # This image's sshd listens on 2222, not 22: ssh -p 2222 audit@172.28.0.12
+  demo-ssh:
+    image: lscr.io/linuxserver/openssh-server:latest
+    container_name: demo-ssh
+    profiles: ["demo"]
+    environment:
+      PASSWORD_ACCESS: "true"
+      USER_NAME: "audit"
+      USER_PASSWORD: "auditpw"
+      SUDO_ACCESS: "false"
+    networks:
+      auditnet:
+        ipv4_address: 172.28.0.12
+    restart: unless-stopped
+
+networks:
+  # IPv4-only by default so `./run.sh` never fails on hosts where IPv6 is
+  # disabled at the kernel or ip6tables is unavailable. Clients still route their
+  # IPv6 into the tunnel (no leak around the audit); without v6 egress the
+  # entrypoint refuses it so they fall back to IPv4 at once. For full IPv6 egress
+  # (tunnel v6 intercepted like IPv4), opt in with:
+  #   docker compose -f docker-compose.yml -f docker-compose.ipv6.yml up -d
+  auditnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
