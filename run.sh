@@ -126,6 +126,46 @@ case "${1:-}" in
   *) fail "알 수 없는 명령 '$1'" "사용법: ./run.sh [revoke <peer> | reissue <peer>]" ;;
 esac
 
+# udp_in_use <포트>: 포트를 실제로 열어 보고, 이미 사용 중이면 0 을 반환합니다. ss 는 이 커널에서 listen
+# 중인 소켓만 보여 주므로, 커널 밖에서 잡거나 예약한 포트(WSL2 mirrored 네트워킹의 Windows 예약 구간 등)는
+# 열어 봐야 압니다. 권한 부족(1024 미만)은 Docker 데몬에는 해당하지 않으므로 사용 중으로 보지 않습니다.
+udp_in_use() {
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$1" <<'PY'
+import errno, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EADDRINUSE else 1)
+sys.exit(1)
+PY
+}
+
+# port_hint: UDP $WG_PORT 를 열 수 없을 때의 조치 방법을 출력합니다.
+port_hint() {
+  local p free='<다른 포트>'
+  if [ -n "${CURRENT_PORT:-}" ] && [ "$CURRENT_PORT" != "$WG_PORT" ]; then
+    # 실행 중인 서버가 있으면 그 포트를 안내합니다. 다른 포트를 권하면 클라이언트 설정이 모두 바뀝니다.
+    echo "지금 실행 중인 서버는 UDP $CURRENT_PORT 을 씁니다. 그대로 쓰려면: WG_PORT=$CURRENT_PORT ./run.sh"
+  else
+    for p in 41820 31820 21820 13231; do
+      if [ "$p" != "$WG_PORT" ] && ! udp_in_use "$p"; then
+        free="$p"
+        break
+      fi
+    done
+    echo "다른 포트를 지정하세요: WG_PORT=$free ./run.sh (이후 실행에도 같은 WG_PORT 를 지정합니다. 클라이언트 설정에도 그 포트가 들어갑니다.)"
+  fi
+  if command -v wslinfo >/dev/null 2>&1 && [ "$(wslinfo --networking-mode 2>/dev/null || true)" = mirrored ]; then
+    echo "  WSL2 mirrored 네트워킹에서는 Windows 의 포트 사용·예약이 WSL 에도 적용되며, Linux 의 ss 에는 보이지 않습니다."
+    echo "  Windows 에서 확인: netsh int ipv4 show excludedportrange protocol=udp (예약 구간),"
+    echo "  PowerShell 의 Get-NetUDPEndpoint -LocalPort $WG_PORT (점유 프로그램)."
+  else
+    echo "  점유한 프로세스는 sudo ss -lunp 로 확인합니다."
+  fi
+}
+
 # --- 사전 점검: TUN 장치와 UDP 포트 ----------------------------------------------
 if [ "$(uname -s)" = Linux ] && [ ! -e /dev/net/tun ]; then
   fail "/dev/net/tun 이 없습니다(userspace WireGuard 에 필요)." "sudo modprobe tun"
@@ -133,18 +173,23 @@ fi
 
 OWN_ID="$(running_id || true)"
 OWN_HAS_PORT=0
-if [ -n "$OWN_ID" ] && docker port "$OWN_ID" 2>/dev/null | grep -q "^$WG_PORT/udp"; then
-  OWN_HAS_PORT=1
+CURRENT_PORT=""
+if [ -n "$OWN_ID" ]; then
+  CURRENT_PORT="$(docker port "$OWN_ID" 2>/dev/null | sed -n 's|^\([0-9][0-9]*\)/udp .*|\1|p' | head -n 1 || true)"
+  [ "$CURRENT_PORT" != "$WG_PORT" ] || OWN_HAS_PORT=1
 fi
 if [ "$OWN_HAS_PORT" = 0 ]; then
   OTHER="$(docker ps --filter "publish=$WG_PORT/udp" --format '{{.Names}}' | head -n 1)"
   [ -z "$OTHER" ] ||
     fail "UDP $WG_PORT 포트를 다른 컨테이너($OTHER)가 사용 중입니다." "그 컨테이너를 중지하거나 WG_PORT=<다른 포트> ./run.sh"
-  if command -v ss >/dev/null 2>&1; then
-    [ -z "$(ss -Hlun "sport = :$WG_PORT" 2>/dev/null)" ] ||
-      fail "UDP $WG_PORT 포트가 이미 사용 중입니다." "점유한 프로세스를 중지하거나(sudo ss -lunp 로 확인) WG_PORT=<다른 포트> ./run.sh"
-  else
-    warn "ss 명령이 없어 UDP 포트 충돌을 확인하지 못했습니다."
+  if command -v ss >/dev/null 2>&1 && [ -n "$(ss -Hlun "sport = :$WG_PORT" 2>/dev/null)" ]; then
+    fail "UDP $WG_PORT 포트가 이미 사용 중입니다." "$(port_hint)"
+  fi
+  if udp_in_use "$WG_PORT"; then
+    fail "UDP $WG_PORT 포트를 열 수 없습니다(이 커널에는 점유한 프로세스가 보이지 않습니다)." "$(port_hint)"
+  fi
+  if ! command -v ss >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    warn "ss 와 python3 가 없어 UDP 포트 충돌을 확인하지 못했습니다."
   fi
 fi
 
@@ -193,8 +238,18 @@ chmod 700 clients 2>/dev/null || warn "clients/ 의 권한을 바꿀 수 없습�
 
 echo ">> Docker Engine $ENGINE_VERSION, Compose $COMPOSE_VERSION"
 echo ">> WireGuard endpoint: $WG_ENDPOINT, UDP $WG_PORT ($ENDPOINT_NOTE), MTU $WG_MTU, PEERS $PEERS"
-"${DC[@]}" up -d --build ||
-  fail "컨테이너 기동에 실패했습니다." "위의 docker compose 출력을 확인하세요(이미지 빌드에는 네트워크가 필요합니다)."
+if ! "${DC[@]}" up -d --build; then
+  # 컨테이너를 만든 뒤 시작에 실패했다면 Docker 가 사유를 기록해 둡니다.
+  FAILED_ID="$("${DC[@]}" ps -a -q "$SERVICE" 2>/dev/null | head -n 1 || true)"
+  WHY=""
+  [ -z "$FAILED_ID" ] || WHY="$(docker inspect -f '{{.State.Error}}' "$FAILED_ID" 2>/dev/null || true)"
+  case "$WHY" in
+    *"address already in use"* | *"port is already allocated"*)
+      fail "UDP $WG_PORT 포트를 열 수 없습니다: $WHY" "$(port_hint)"
+      ;;
+  esac
+  fail "컨테이너 기동에 실패했습니다.${WHY:+ $WHY}" "위의 docker compose 출력을 확인하세요(이미지 빌드에는 네트워크가 필요합니다)."
+fi
 
 # 이전 실행의 파일은 아무것도 증명하지 못하므로 헬스체크(모든 서비스 응답)를 기다립니다.
 echo ">> Waiting for the VPN server to become healthy (up to ${HEALTH_TIMEOUT}s)..."

@@ -37,11 +37,20 @@ PEERS=2 ./run.sh                             # 피어 추가(접속 중인 피�
 
 `./run.sh` 는 다음을 수행하며, 어느 단계든 실패하면 원인과 조치 방법을 출력하고 0 이 아닌 코드로 끝납니다.
 
-1. 사전 점검: Docker·Compose 버전, 데몬 접근, `/dev/net/tun`, UDP 포트 충돌. 탐지한 IP 가 사설 대역이면 NAT 경고
+1. 사전 점검: Docker·Compose 버전, 데몬 접근, `/dev/net/tun`, UDP 포트 충돌(`ss` 확인 뒤 포트를 실제로 열어 봄, `python3` 필요). 탐지한 IP 가 사설 대역이면 NAT 경고
 2. `docker compose up -d --build`. 최초 실행 때 서버·피어 키, 피어별 PresharedKey, Root CA, SSH 호스트 키, 관리자 비밀번호를 생성합니다(재실행 때는 유지)
 3. 헬스체크(모든 서비스 응답) 대기, 설정 파일 검증과 핫 리로드, 접속 설정(`PEERS`·`WG_ENDPOINT`·`WG_MTU`) 반영
 4. 호스트의 UDP `WG_PORT` conntrack 항목 정리(`conntrack` 도구와 root 권한이 없으면 경고와 수동 명령 안내)
 5. 피어 설정 경로, 터미널 QR, CA 파일 경로, SSH 호스트 키 fingerprint, 관리 URL, 내부망 허용 목록 출력
+
+**`UDP 51820 포트를 열 수 없습니다` 가 나오는데 `ss` 에는 아무것도 없다면 (WSL2 mirrored 네트워킹):** Windows 의 포트 사용·예약이 WSL 에도
+적용됩니다. Hyper-V/WinNAT 은 49152 이상에서 100개 단위 구간을 자동으로 예약하며(재부팅하면 달라질 수 있음), 51820 이 그 안에 들 수 있습니다.
+Windows 에서 `netsh int ipv4 show excludedportrange protocol=udp` 로 확인합니다. 해결 방법은 둘 중 하나입니다.
+
+- 예약되지 않은 포트를 씁니다: `WG_PORT=41820 ./run.sh`. 이후 실행에도 같은 값을 지정해야 합니다(`export WG_PORT=41820`).
+- 51820 을 관리자 예약으로 먼저 잡아 두면(목록에 `*` 표시) WSL 에서는 열 수 있고 Windows 가 자동으로 가져가지 않습니다. 관리자 PowerShell 에서
+  `net stop winnat`, `netsh int ipv4 add excludedportrange protocol=udp startport=51820 numberofports=1 store=persistent`, `net start winnat`
+  순서로 실행합니다. (관리자 예약 구간이 WSL 에서 열리는 것은 확인했지만, 이 절차 자체는 시험하지 않았습니다.)
 
 | 산출물 | 용도 |
 |------|------|
