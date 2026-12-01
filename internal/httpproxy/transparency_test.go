@@ -81,7 +81,7 @@ func TestRequestLogShowsOriginalHeadersAndChanges(t *testing.T) {
 		io.WriteString(w, "hello")
 	}))
 	defer up.Close()
-	cfg := &config.Config{QUICMode: "block", Modify: config.ModifyConfig{HTTP: []config.HTTPModify{{
+	cfg := &config.Config{QUICMode: "block_for_fallback", Modify: config.ModifyConfig{HTTP: []config.HTTPModify{{
 		Host:                 "*",
 		SetRequestHeaders:    map[string]string{"X-VPN-Audit": "req"},
 		RemoveRequestHeaders: []string{"X-Test"},

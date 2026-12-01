@@ -11,9 +11,9 @@ version: 1
 default: allow
 
 # 인스펙션 대상과 수동 bypass 목록입니다. 대상이 아닌 트래픽은 복호화하지 않고 통과시키며
-# 메타데이터는 남깁니다.
+# 메타데이터는 남깁니다. 항목은 cidr(또는 ip)·ports·sni·protocol(tls|http|ssh|mysql)을 조합합니다.
 intercept:
-  only: []              # 비어 있으면 모든 대상. 예: [{sni: "*.corp.example"}, {ports: [443]}]
+  only: []              # 비어 있으면 모든 대상. 예: [{sni: "*.corp.example"}, {protocol: [tls, http], ports: [443, 80]}]
   bypass: []            # 예: [{sni: "*.bank.example"}, {cidr: "203.0.113.0/24"}]
   auto_bypass: true     # 인증서 피닝·mTLS·ECH 로 복호화할 수 없는 (피어, SNI)를 1시간 통과시킵니다
 

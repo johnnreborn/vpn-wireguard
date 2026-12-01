@@ -120,7 +120,7 @@ func (rt *auditRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Alt-Svc 를 제거해서 HTTP/3 지원 클라이언트가 h3 엔드포인트를 발견하고 검사 가능한
 	// TCP/TLS 경로를 벗어나지 못하게 합니다(UDP/443 차단을 보완함). QUIC 을 MITM 하거나
 	// passthrough 하는 중에는 건너뜁니다.
-	if pol.QUICMode() == "block" && resp.Header.Get("Alt-Svc") != "" {
+	if pol.QUICMode() == policy.QUICBlockForFallback && resp.Header.Get("Alt-Svc") != "" {
 		resp.Header.Del("Alt-Svc")
 	}
 

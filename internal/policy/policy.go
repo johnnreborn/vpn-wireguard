@@ -59,26 +59,53 @@ const (
 	maxMaxQueryBytes = 1 << 30
 )
 
-// connRule 은 가로채기 대상 선별(intercept.only/bypass)의 목적지 매처입니다.
+// 대상 선별(intercept)의 protocol 값입니다. 바이트로 탐지한 프로토콜이며, TLS 는 복호화 전 기준입니다.
+const (
+	InterceptTLS   = "tls"
+	InterceptHTTP  = "http" // HTTP/1.1 과 h2c(평문 HTTP/2)
+	InterceptSSH   = "ssh"
+	InterceptMySQL = "mysql"
+)
+
+var interceptProtocols = []string{InterceptTLS, InterceptHTTP, InterceptSSH, InterceptMySQL}
+
+// InterceptTarget 은 대상 선별에 쓰는 흐름 정보입니다. SNI 는 TLS 흐름에만 있고, Protocol 은 탐지한
+// 프로토콜(Intercept* 값, 모르면 빈 값)입니다.
+type InterceptTarget struct {
+	Addr     netip.Addr
+	Port     uint16
+	SNI      string
+	Protocol string
+}
+
+// connRule 은 가로채기 대상 선별(intercept.only/bypass)의 매처입니다.
 type connRule struct {
 	prefix netip.Prefix
 	hasNet bool
 	ports  map[uint16]bool
 	sni    string
+	protos map[string]bool // nil 이면 모든 프로토콜
 }
 
-func (r connRule) match(addr netip.Addr, port uint16, sni string) bool {
-	if r.hasNet && !r.prefix.Contains(addr.Unmap()) {
+func (r connRule) match(t InterceptTarget) bool {
+	if r.hasNet && !r.prefix.Contains(t.Addr.Unmap()) {
 		return false
 	}
-	if r.ports != nil && !r.ports[port] {
+	if r.ports != nil && !r.ports[t.Port] {
 		return false
 	}
-	if r.sni != "" && (sni == "" || !hostMatch(r.sni, sni)) {
+	if r.sni != "" && (t.SNI == "" || !hostMatch(r.sni, t.SNI)) {
+		return false
+	}
+	if r.protos != nil && !r.protos[t.Protocol] {
 		return false
 	}
 	return true
 }
+
+// destOnly 는 r 이 목적지(IP·포트)만 보는지 알려 줍니다. 그런 규칙은 프로토콜을 알기 전에도 판정이
+// 확정됩니다.
+func (r connRule) destOnly() bool { return r.sni == "" && r.protos == nil }
 
 type httpModRule struct {
 	host       string
@@ -198,10 +225,9 @@ func (p *Policy) compileSettings() error {
 	cfg := p.cfg
 	bad := cfg.ProxyError
 
-	switch cfg.QUICMode {
-	case "", "block", "mitm", "passthrough":
-	default:
-		return bad("quic_mode", fmt.Errorf("unknown mode %q (want block, mitm or passthrough)", cfg.QUICMode))
+	if _, ok := CanonicalQUICMode(cfg.QUICMode); !ok {
+		return bad("quic_mode", fmt.Errorf("unknown mode %q (want %s, %s or %s)", cfg.QUICMode,
+			QUICPassthrough, QUICBlockForFallback, QUICInspect))
 	}
 	if cfg.Detection.SniffTimeoutMs < 0 {
 		return bad("detection.sniff_timeout_ms", errors.New("must not be negative"))
@@ -401,8 +427,23 @@ func compileConnRules(cfg *config.Config, section string, in []config.ConnRule) 
 		if cr.sni, err = compileHostRule(r.SNI); err != nil {
 			return nil, cfg.InterceptError(at+".sni", err)
 		}
-		if !cr.hasNet && cr.ports == nil && cr.sni == "" {
-			return nil, cfg.InterceptError(at, errors.New("needs at least one of ip, cidr, ports, sni"))
+		if r.Protocol != nil {
+			cr.protos = map[string]bool{}
+			for _, name := range r.Protocol {
+				name = strings.ToLower(strings.TrimSpace(name))
+				if !slices.Contains(interceptProtocols, name) {
+					return nil, cfg.InterceptError(at+".protocol", fmt.Errorf("unknown protocol %q (want one of %s)",
+						name, strings.Join(interceptProtocols, ", ")))
+				}
+				cr.protos[name] = true
+			}
+			// SNI 는 TLS 흐름에만 있으므로, tls 가 없는 프로토콜 조건과 함께 쓴 규칙은 절대 일치하지 않습니다.
+			if cr.sni != "" && !cr.protos[InterceptTLS] {
+				return nil, cfg.InterceptError(at+".sni", errors.New("sni only matches tls flows; add tls to protocol or remove sni"))
+			}
+		}
+		if !cr.hasNet && cr.ports == nil && cr.sni == "" && cr.protos == nil {
+			return nil, cfg.InterceptError(at, errors.New("needs at least one of ip, cidr, ports, sni, protocol"))
 		}
 		out = append(out, cr)
 	}
@@ -509,10 +550,10 @@ type HTTPMods struct {
 }
 
 // Intercepted 는 플로우를 종단해서 해석해야 하는지 알려 줍니다. 그 반대는 플로우 수준에서
-// 감사하고 손대지 않고 그대로 통과시키는 경우입니다.
-func (p *Policy) Intercepted(addr netip.Addr, port uint16, sni string) bool {
+// 감사하고 손대지 않고 그대로 통과시키는 경우입니다. bypass 가 only 보다 우선합니다.
+func (p *Policy) Intercepted(t InterceptTarget) bool {
 	for _, r := range p.bypass {
-		if r.match(addr, port, sni) {
+		if r.match(t) {
 			return false
 		}
 	}
@@ -520,7 +561,32 @@ func (p *Policy) Intercepted(addr netip.Addr, port uint16, sni string) bool {
 		return true
 	}
 	for _, r := range p.only {
-		if r.match(addr, port, sni) {
+		if r.match(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// MayIntercept 는 아직 프로토콜도 SNI 도 모르는(클라이언트가 침묵하는) 흐름이 탐지 뒤에 인스펙션
+// 대상이 될 수 있는지 알려 줍니다. false 이면 어떤 프로토콜로 드러나도 대상이 아니므로 바로 통과시켜도
+// 됩니다. 프로토콜·SNI 조건이 있는 규칙은 나중에 일치할 수 있으므로, only 에서는 일치할 수 있는 것으로,
+// bypass 에서는 아직 확정되지 않은 것으로 봅니다. 그래서 침묵하다가 TLS 를 보내는 클라이언트도 SNI
+// 규칙으로 선별됩니다.
+func (p *Policy) MayIntercept(addr netip.Addr, port uint16) bool {
+	t := InterceptTarget{Addr: addr, Port: port}
+	for _, r := range p.bypass {
+		if r.destOnly() && r.match(t) {
+			return false
+		}
+	}
+	if len(p.only) == 0 {
+		return true
+	}
+	for _, r := range p.only {
+		dest := r
+		dest.sni, dest.protos = "", nil
+		if dest.match(t) {
 			return true
 		}
 	}
@@ -688,12 +754,15 @@ func portMatch(ports []int, port uint16, def uint16) bool {
 	return false
 }
 
-// SniffTimeout 은 힌트가 없는 포트에서 내용 스니핑을 기다리는 시간입니다(기본값 600ms).
+// defaultSniffTimeout 은 클라이언트 첫 데이터를 기다리는 기본 시간입니다(PRD §6.2).
+const defaultSniffTimeout = 300 * time.Millisecond
+
+// SniffTimeout 은 힌트가 없는 포트에서 내용 스니핑을 기다리는 시간입니다(기본값 300ms).
 func (p *Policy) SniffTimeout() time.Duration {
 	if p.cfg.Detection.SniffTimeoutMs > 0 {
 		return time.Duration(p.cfg.Detection.SniffTimeoutMs) * time.Millisecond
 	}
-	return 600 * time.Millisecond
+	return defaultSniffTimeout
 }
 
 // ClientFirstPort 는 port 가 클라이언트가 먼저 말하는 것으로 알려진 포트인지 알려 줍니다.
@@ -716,12 +785,39 @@ func (p *Policy) ClientFirstPort(port uint16) bool {
 	return false
 }
 
-// QUICMode 는 "block"(기본값), "mitm", "passthrough" 중 하나를 반환합니다.
-func (p *Policy) QUICMode() string {
-	if p.cfg.QUICMode == "" {
-		return "block"
+// QUIC(UDP/443) 처리 모드입니다(PRD §7.1).
+const (
+	// QUICPassthrough 는 QUIC 을 그대로 중계합니다. 가용성은 최대, 감사 범위는 최소입니다.
+	QUICPassthrough = "passthrough"
+	// QUICBlockForFallback 은 UDP/443 을 거부해 브라우저가 검사 가능한 TCP 경로(h2)로 폴백하게 합니다.
+	QUICBlockForFallback = "block_for_fallback"
+	// QUICInspect 는 QUIC 을 종단해 HTTP/3 를 인스펙션합니다.
+	QUICInspect = "inspect"
+)
+
+// legacyQUICModes 는 예전 이름과 지금 이름의 대응입니다. 기존 설정이 깨지지 않도록 받되 경고합니다.
+var legacyQUICModes = map[string]string{"block": QUICBlockForFallback, "mitm": QUICInspect}
+
+// CanonicalQUICMode 는 설정값(대소문자 무시, 예전 이름 포함)을 모드 이름으로 바꿉니다. 빈 값은 기본값
+// (block_for_fallback)입니다. 알 수 없는 값이면 ok 가 false 입니다.
+func CanonicalQUICMode(s string) (mode string, ok bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "":
+		return QUICBlockForFallback, true
+	case QUICPassthrough, QUICBlockForFallback, QUICInspect:
+		return s, true
 	}
-	return p.cfg.QUICMode
+	if m, legacy := legacyQUICModes[s]; legacy {
+		return m, true
+	}
+	return "", false
+}
+
+// QUICMode 는 QUICPassthrough, QUICBlockForFallback(기본값), QUICInspect 중 하나를 반환합니다.
+func (p *Policy) QUICMode() string {
+	m, _ := CanonicalQUICMode(p.cfg.QUICMode) // Compile 이 이미 검증했습니다
+	return m
 }
 
 // RedactSQL 은 로그에 남기기 전에 쿼리 안의 자격증명 리터럴을 마스킹합니다.

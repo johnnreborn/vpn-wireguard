@@ -72,7 +72,7 @@ func TestHandlerAuditsLikeTCP(t *testing.T) {
 	}))
 	defer up.Close()
 
-	cfg := &config.Config{QUICMode: "mitm", Rules: []config.Rule{{ID: "no-h3-host", Protocol: "tls",
+	cfg := &config.Config{QUICMode: "inspect", Rules: []config.Rule{{ID: "no-h3-host", Protocol: "tls",
 		Match: config.Match{SNI: []string{"blocked.test"}}, Action: config.Action{Type: "deny", Message: "h3 host blocked"}}}}
 	pol, err := policy.Compile(cfg)
 	if err != nil {

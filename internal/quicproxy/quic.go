@@ -2,7 +2,7 @@
 // 역프록시합니다. TCP 경로가 h1/h2 에 대해 하는 것과 똑같이 h3 에 대해서도 평문 관찰과
 // 정책 적용을 제공합니다.
 //
-// QUICMode == "mitm" 일 때만 활성화됩니다. 클라이언트의 UDP/443 은 entrypoint 가 이
+// QUIC 모드가 inspect(PRD §7.1)일 때만 활성화됩니다. 클라이언트의 UDP/443 은 entrypoint 가 이
 // 리스너로 REDIRECT 하며, conntrack 이 응답 경로에서 원래 서버 주소를 복원하므로
 // SO_ORIGINAL_DST 가 필요 없고 업스트림은 요청 authority(SNI/Host)로 다이얼합니다.
 // 비활성화되면 QUIC 은 예전처럼 차단(기본값)되거나 그대로 통과합니다.

@@ -1,7 +1,7 @@
 // Command proxy 는 투명 VPN 감사 프록시입니다. VPN 클라이언트의 TCP 플로우는
 // iptables 가 이곳으로 REDIRECT 합니다. 각 연결은 원 목적지를 복원하고 프로토콜을
 // 탐지한 뒤, 해석(HTTP/TLS, MySQL, SSH)해서 감사와 정책을 적용하거나 손대지 않고
-// 그대로 통과시킵니다. 가로챈 HTTP/3(QUIC) 은 QUICMode == "mitm" 일 때 별도의 UDP
+// 그대로 통과시킵니다. 가로챈 HTTP/3(QUIC) 은 QUIC 모드가 inspect 일 때 별도의 UDP
 // 리스너가 처리합니다. TCP 가 아닌 트래픽은 internal/nontcp 가 감사하고 제어합니다.
 package main
 
@@ -59,7 +59,7 @@ const (
 	// 트래픽까지 막히기 때문입니다. SSH·WebSocket 같은 장수 세션을 넉넉히 수용할 만큼 크게 둡니다.
 	defaultMaxConns = 8192
 
-	// quicListen 은 HTTP/3 MITM 리스너가 바인딩하는 UDP 주소입니다(QUICMode mitm).
+	// quicListen 은 HTTP/3 MITM 리스너가 바인딩하는 UDP 주소입니다(QUIC 모드 inspect).
 	quicListen = ":8889"
 	// lastGoodDir 은 CA 디렉터리와 같은 볼륨에 있는 디렉터리로, 가장 최근에 컴파일에 성공한
 	// 동작 설정과 정책의 사본을 보관합니다.
@@ -245,7 +245,7 @@ func main() {
 
 	// HTTP/3 MITM 리스너(opt-in). 표준 격리 경로(QUIC 차단 + Alt-Svc 제거)가 bring-up 을
 	// 좌우하도록 기본적으로는 꺼 둡니다.
-	if snap.Pol.QUICMode() == "mitm" {
+	if snap.Pol.QUICMode() == policy.QUICInspect {
 		safe.Go("http3 proxy", func() {
 			if err := quicproxy.Run(quicListen, ca, store, d.guard); err != nil {
 				log.Error("http3 proxy exited", "addr", quicListen, "err", err)
@@ -445,7 +445,7 @@ func nonTCPJudge(store *policy.Store, guard *netguard.Guard, names *dnsproxy.Tab
 		switch {
 		case v.Block:
 			return j
-		case proto == protoUDP && port == 443 && pol.QUICMode() == "block":
+		case proto == protoUDP && port == 443 && pol.QUICMode() == policy.QUICBlockForFallback:
 			return builtin("builtin:quic-block")
 		case len(v.Monitored) > 0:
 			j.Action = policy.ActionMonitor
@@ -628,11 +628,22 @@ func (f *flow) serveClientFirst(conn net.Conn, buf []byte) {
 		f.identifyHost(sni, clientAddrString(f.src))
 	}
 
+	// 인스펙션 여부를 차단 응답보다 먼저 정합니다. 인스펙션하지 않는 TLS 는 차단할 때도 프록시 인증서를
+	// 내밀지 않아야 하기 때문입니다(PRD §10.2).
+	bypassReason := f.bypassReason(proto, sni, hello)
+
 	// 연결 레벨 ACL: passthrough 를 포함해 모든 프로토콜에 적용되며, 탐지한 프로토콜의 형식으로
 	// 거부합니다. HTTP 가 아닌 것에 HTTP 응답을 쓰면 클라이언트에게는 깨진 데이터일 뿐입니다.
 	verdict := f.pol.EvalConn(policy.ConnInfo{L4: "tcp", Addr: addr, Port: port, SNI: sni, TLS: proto == detect.TLS})
 	if verdict.Block {
 		msg := verdict.Message
+		if proto == detect.TLS && bypassReason != "" {
+			// 인스펙션 대상이 아닌 TLS(대상 선별 밖, 수동·자동 bypass, 프록시 리프를 쓸 수 없는
+			// 클라이언트)는 종단하지 않고 TLS access_denied alert 로 거부합니다.
+			f.logFlow("blocked", proto, sni, false, verdictDecision(verdict), "bypass_reason", bypassReason)
+			transparent.RejectTLS(conn)
+			return
+		}
 		f.logFlow("blocked", proto, sni, true, verdictDecision(verdict))
 		switch proto {
 		case detect.HTTP1:
@@ -649,31 +660,8 @@ func (f *flow) serveClientFirst(conn net.Conn, buf []byte) {
 		return
 	}
 
-	if !f.pol.Intercepted(addr, port, sni) {
-		f.logFlow("accepted", proto, sni, false, bypass(verdict), "bypass_reason", "intercept policy")
-		transparent.Passthrough(conn, f.dst)
-		return
-	}
-
-	// MITM 이 불가능하다고 드러난 TLS 목적지는 손대지 않고 통과시킵니다. 계속 MITM 하면 그 앱은 영영
-	// 접속하지 못합니다. 서버가 클라이언트 인증서를 요구하는 목적지(mTLS)는 모든 클라이언트에, 인증서
-	// 피닝으로 거부한 목적지는 그 클라이언트에만 적용합니다(httpproxy.AutoBypassed). HTTP 차단·리다이렉트
-	// 규칙이 걸릴 수 있는 호스트는 제외합니다. 핸드셰이크를 일부러 한 번 실패시켜 명시적인 정책을 피할 수
-	// 없게 하기 위해서입니다.
-	if proto == detect.TLS && f.pol.AutoBypass() && !f.pol.HTTPRulesMayMatch(sni) {
-		if reason, ok := httpproxy.AutoBypassed(f.src, f.dst, sni); ok {
-			f.logFlow("accepted", proto, sni, false, bypass(verdict), "bypass_reason", "auto-bypass: "+reason)
-			transparent.Passthrough(conn, f.dst)
-			return
-		}
-	}
-
-	// 프록시의 리프는 ECDSA P-256 이고, ECDSA 를 쓸 수 없는 클라이언트에게는 RSA 를 줍니다. 어느 것도
-	// 쓸 수 없는 클라이언트는 핸드셰이크를 시작하기 전에 통과시킵니다(시작한 뒤에는 되돌릴 수 없음). 자동
-	// 통과와 같은 이유로, HTTP 차단 규칙이 걸릴 수 있는 호스트는 TLS 설정만 바꿔 정책을 피할 수 없도록
-	// 통과시키지 않습니다.
-	if proto == detect.TLS && !f.d.ca.ClientSupportsLeaf(hello) && !f.pol.HTTPRulesMayMatch(sni) {
-		f.logFlow("accepted", proto, sni, false, bypass(verdict), "bypass_reason", "the client cannot use the proxy certificate")
+	if bypassReason != "" {
+		f.logFlow("accepted", proto, sni, false, bypass(verdict), "bypass_reason", bypassReason)
 		transparent.Passthrough(conn, f.dst)
 		return
 	}
@@ -693,6 +681,53 @@ func (f *flow) serveClientFirst(conn net.Conn, buf []byte) {
 		f.logFlow("accepted", proto, sni, false, passthrough(verdict))
 		transparent.Passthrough(conn, f.dst)
 	}
+}
+
+// bypassReason 은 이 흐름을 인스펙션하지 않고 통과시킬 이유를 돌려줍니다. 빈 값이면 인스펙션합니다.
+func (f *flow) bypassReason(proto detect.Proto, sni string, hello *tls.ClientHelloInfo) string {
+	if !f.isInspectionTarget(proto, sni) {
+		return "intercept policy"
+	}
+	// 아래 둘은 TLS 에만 해당합니다. HTTP 차단·리다이렉트 규칙이 걸릴 수 있는 호스트는 제외합니다.
+	// 핸드셰이크를 일부러 한 번 실패시키거나 TLS 설정만 바꿔 명시적인 정책을 피할 수 없게 하기
+	// 위해서입니다.
+	if proto != detect.TLS || f.pol.HTTPRulesMayMatch(sni) {
+		return ""
+	}
+	// MITM 이 불가능하다고 드러난 TLS 목적지는 손대지 않고 통과시킵니다. 계속 MITM 하면 그 앱은 영영
+	// 접속하지 못합니다. 학습은 (피어, SNI) 단위입니다(httpproxy.AutoBypassed).
+	if f.pol.AutoBypass() {
+		if reason, ok := httpproxy.AutoBypassed(f.src, f.dst, sni); ok {
+			return "auto-bypass: " + reason
+		}
+	}
+	// 프록시의 리프는 ECDSA P-256 이고, ECDSA 를 쓸 수 없는 클라이언트에게는 RSA 를 줍니다. 어느 것도
+	// 쓸 수 없는 클라이언트는 핸드셰이크를 시작하기 전에 통과시킵니다(시작한 뒤에는 되돌릴 수 없음).
+	if !f.d.ca.ClientSupportsLeaf(hello) {
+		return "the client cannot use the proxy certificate"
+	}
+	return ""
+}
+
+// isInspectionTarget 은 탐지한 프로토콜로 대상 선별(intercept, PRD §6.4)을 평가합니다.
+func (f *flow) isInspectionTarget(proto detect.Proto, sni string) bool {
+	return f.pol.Intercepted(policy.InterceptTarget{Addr: f.dst.Addr(), Port: f.dst.Port(), SNI: sni,
+		Protocol: interceptProtocol(proto)})
+}
+
+// interceptProtocol 은 탐지한 프로토콜을 대상 선별 규칙의 protocol 값으로 바꿉니다.
+func interceptProtocol(p detect.Proto) string {
+	switch p {
+	case detect.TLS:
+		return policy.InterceptTLS
+	case detect.HTTP1, detect.H2C:
+		return policy.InterceptHTTP
+	case detect.SSH:
+		return policy.InterceptSSH
+	case detect.MySQL:
+		return policy.InterceptMySQL
+	}
+	return ""
 }
 
 // serveSilent 는 클라이언트가 아직 아무것도 보내지 않은 플로우를 처리합니다. 업스트림을
@@ -721,7 +756,9 @@ func (f *flow) serveSilent(conn net.Conn) {
 		return
 	}
 
-	if !f.pol.Intercepted(addr, port, "") {
+	// 프로토콜·SNI 조건이 있는 대상 선별 규칙은 아직 판정할 수 없으므로, 어떤 프로토콜로 드러나도 대상이
+	// 아닌 흐름만 여기서 통과시킵니다. 나머지는 먼저 말한 쪽으로 프로토콜을 안 뒤에 판정합니다.
+	if !f.pol.MayIntercept(addr, port) {
 		f.logFlow("accepted", detect.Unknown, "", false, bypass(verdict), "bypass_reason", "intercept policy")
 		transparent.Passthrough(conn, f.dst)
 		return
@@ -748,11 +785,24 @@ func (f *flow) serveSilent(conn net.Conn) {
 			f.serveClientFirst(cc, buf)
 		}
 	case transparent.SpeakerServer:
+		proto := detect.Unknown
 		switch {
 		case detect.LooksMySQLGreeting(sbuf):
+			proto = detect.MySQL
+		case detect.LooksSSHBanner(sbuf):
+			proto = detect.SSH
+		}
+		if proto != detect.Unknown && !f.isInspectionTarget(proto, "") {
+			// 이미 연결한 업스트림을 그대로 씁니다. 서버의 첫 바이트는 sc 가 재생합니다.
+			f.logFlow("accepted", proto, "", false, bypass(verdict), "bypass_reason", "intercept policy")
+			transparent.Splice(cc, sc)
+			return
+		}
+		switch proto {
+		case detect.MySQL:
 			f.logFlow("accepted", detect.MySQL, "", true, verdictDecision(verdict))
 			mysqlproxy.Handle(cc, sc, f.dst, f.d.ca, f.d.store)
-		case detect.LooksSSHBanner(sbuf):
+		case detect.SSH:
 			_ = up.Close() // 인증 과정에서 사용자의 자격증명으로 업스트림을 다이얼합니다
 			f.serveSSH(cc, verdict)
 		default:

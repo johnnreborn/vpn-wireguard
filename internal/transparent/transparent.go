@@ -285,6 +285,18 @@ func tcpConnOf(c net.Conn) *net.TCPConn {
 	}
 }
 
+// tlsAccessDenied 는 fatal access_denied(49) alert 레코드입니다. 버전을 협상하기 전이므로 레코드 버전은
+// TLS 1.0 으로 둡니다(crypto/tls 도 협상 전의 alert 를 이렇게 보내며, 모든 버전의 클라이언트가 받음).
+var tlsAccessDenied = []byte{0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x31}
+
+// RejectTLS 는 ClientHello 를 보낸 클라이언트를 TLS access_denied alert 로 거부하고 닫습니다. 프록시
+// 인증서를 내밀지 않으므로, 인스펙션하지 않는 TLS 흐름을 차단할 때 씁니다(PRD §10.2).
+func RejectTLS(c net.Conn) {
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, _ = c.Write(tlsAccessDenied)
+	CloseAfterReply(c, time.Second)
+}
+
 // CloseAfterReply 는 방금 쓴 응답이 상대에게 닿도록 쓰기 쪽을 먼저 닫고, 상대가 이미 보낸
 // 바이트를 잠시 읽어 버린 뒤 연결을 닫습니다. 읽지 않은 데이터를 남긴 채 닫으면 커널이 FIN
 // 대신 RST 를 보내고, 그러면 상대가 아직 읽지 않은 응답이 버려질 수 있습니다.

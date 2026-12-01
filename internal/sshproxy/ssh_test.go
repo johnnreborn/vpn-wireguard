@@ -476,9 +476,12 @@ func TestExecBlockedMessageAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	out, err := s.Output("forbidden thing")
-	if !strings.Contains(string(out), "blocked by VPN audit policy") {
-		t.Fatalf("out=%q", out)
+	// 사유는 stderr 로, 종료 상태는 1 입니다(PRD §10.2). stdout 은 명령의 출력처럼 보이면 안 됩니다.
+	var stdout, stderr bytes.Buffer
+	s.Stdout, s.Stderr = &stdout, &stderr
+	err = s.Run("forbidden thing")
+	if !strings.Contains(stderr.String(), "blocked by VPN audit policy") || stdout.Len() != 0 {
+		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	var ee *ssh.ExitError
 	if !errors.As(err, &ee) || ee.ExitStatus() != 1 {
@@ -498,8 +501,8 @@ func TestBlockShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	var out bytes.Buffer
-	s.Stdout = &out
+	var stdout, stderr bytes.Buffer
+	s.Stdout, s.Stderr = &stdout, &stderr
 	if err := s.Shell(); err != nil {
 		t.Fatalf("shell request should succeed so the message displays: %v", err)
 	}
@@ -508,8 +511,8 @@ func TestBlockShell(t *testing.T) {
 	if !errors.As(err, &ee) || ee.ExitStatus() != 1 {
 		t.Fatalf("wait: %v", err)
 	}
-	if !strings.Contains(out.String(), "blocked by VPN audit policy") {
-		t.Fatalf("out=%q", out.String())
+	if !strings.Contains(stderr.String(), "blocked by VPN audit policy") || stdout.Len() != 0 {
+		t.Fatalf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -518,32 +521,43 @@ func TestBlockShell(t *testing.T) {
 	}
 }
 
-// 차단된 사용자는 비밀번호 프롬프트도 업스트림 접속도 없이 메시지를 봅니다.
+// 차단된 사용자는 SSH_MSG_USERAUTH_BANNER 로 사유를 본 뒤 인증에 실패합니다(PRD §10.2). 그 뒤에 보낸
+// 비밀번호는 업스트림에 가지도, 기록되지도 않고, keyboard-interactive 질문도 하지 않습니다.
 func TestBlockUsers(t *testing.T) {
 	d := startFakeSSHD(t)
 	addr := startProxy(t, d.addr, denySSH(config.Match{User: policytest.L("root")}))
+	logs := captureAudit(t)
 
-	c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
-		User:            "root",
+	var banners []string
+	asked := false
+	_, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User: "root",
+		Auth: []ssh.AuthMethod{
+			ssh.Password("s3cret-root-pw"),
+			ssh.KeyboardInteractive(func(_, _ string, q []string, _ []bool) ([]string, error) {
+				asked = true
+				return make([]string, len(q)), nil
+			}),
+		},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		BannerCallback:  func(m string) error { banners = append(banners, m); return nil },
 		Timeout:         5 * time.Second,
 	})
-	if err != nil {
-		t.Fatalf("blocked user should get in without a password to see the message: %v", err)
+	if err == nil {
+		t.Fatal("a blocked user authenticated")
 	}
-	defer c.Close()
-	s, err := c.NewSession()
-	if err != nil {
-		t.Fatal(err)
+	if len(banners) != 1 || !strings.Contains(banners[0], "blocked by VPN audit policy") {
+		t.Fatalf("banners=%q (want the reason once)", banners)
 	}
-	defer s.Close()
-	out, err := s.Output("anything")
-	var ee *ssh.ExitError
-	if !errors.As(err, &ee) || !strings.Contains(string(out), "blocked by VPN audit policy") {
-		t.Fatalf("out=%q err=%v", out, err)
+	if asked {
+		t.Fatal("the proxy asked a blocked user for a password")
 	}
 	if d.connectionCount() != 0 {
 		t.Fatal("upstream was contacted for a blocked user")
+	}
+	waitFor(t, logs, `"event":"session-blocked"`)
+	if out := logs.String(); strings.Contains(out, "s3cret-root-pw") || strings.Contains(out, "handshake-fail") {
+		t.Fatalf("logs: %s", out)
 	}
 
 	// 다른 사용자는 영향을 받지 않으며 여전히 인증할 수 있어야 합니다.
@@ -570,7 +584,9 @@ func runOne(t *testing.T, c *ssh.Client, cmd string) (string, error) {
 	return string(out), err
 }
 
-func TestRejectConnShowsMessage(t *testing.T) {
+// 연결 전체 차단은 USERAUTH_BANNER 로 사유를 보낸 뒤 인증을 실패시킵니다(PRD §10.2). 비밀번호 방식을
+// 알리지 않으므로 클라이언트는 비밀번호를 묻지 않고, 공개키도 모두 거절됩니다.
+func TestRejectConnBannerThenAuthFailure(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := HostSigner(dir); err != nil {
 		t.Fatal(err)
@@ -581,42 +597,40 @@ func TestRejectConnShowsMessage(t *testing.T) {
 	}
 	defer ln.Close()
 	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			RejectConn(c, netip.MustParseAddrPort("192.0.2.1:22"), dir, "Host blocked by ACL.")
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go RejectConn(c, netip.MustParseAddrPort("192.0.2.1:22"), dir, "Host blocked by ACL.")
 		}
 	}()
-	c, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
-		User:            "anyone",
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
-	})
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	s, err := c.NewSession()
+	key, err := ssh.NewSignerFromKey(priv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	if err := s.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	s.Stdout = &out
-	if err := s.Shell(); err != nil {
-		t.Fatal(err)
-	}
-	var ee *ssh.ExitError
-	if err := s.Wait(); !errors.As(err, &ee) || ee.ExitStatus() != 1 {
-		t.Fatalf("wait: %v", err)
-	}
-	if !strings.Contains(out.String(), "Host blocked by ACL.") {
-		t.Fatalf("out=%q", out.String())
-	}
-	if _, err := c.Dial("tcp", "127.0.0.1:1"); err == nil {
-		t.Fatal("forward should be refused")
+	for _, auth := range [][]ssh.AuthMethod{
+		{ssh.PasswordCallback(func() (string, error) { t.Error("password asked"); return "", errors.New("no") })},
+		{ssh.PublicKeys(key)},
+	} {
+		var banner string
+		_, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{
+			User:            "anyone",
+			Auth:            auth,
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			BannerCallback:  func(m string) error { banner += m; return nil },
+			Timeout:         5 * time.Second,
+		})
+		if err == nil {
+			t.Fatal("a blocked connection authenticated")
+		}
+		if banner != "Host blocked by ACL.\r\n" {
+			t.Fatalf("banner=%q", banner)
+		}
 	}
 }
 

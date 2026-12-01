@@ -157,6 +157,10 @@ func (p *Policy) Warnings() []string {
 		out = append(out, p.cfg.ProxyError("intercept",
 			errors.New("intercept has moved to the policy file (policy.yaml); it is still applied from here for now")).Error())
 	}
+	if m, legacy := legacyQUICModes[strings.ToLower(strings.TrimSpace(p.cfg.QUICMode))]; legacy {
+		out = append(out, p.cfg.ProxyError("quic_mode",
+			fmt.Errorf("%q is the old name of %q; it is still accepted", p.cfg.QUICMode, m)).Error())
+	}
 	for _, r := range p.mysql {
 		if r.allow || (r.queryRe == nil && r.commands == nil) {
 			continue

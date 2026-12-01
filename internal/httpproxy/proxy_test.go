@@ -70,7 +70,7 @@ func TestServeModifyAndAltSvcStrip(t *testing.T) {
 	}))
 	defer up.Close()
 
-	cfg := &config.Config{QUICMode: "block", Modify: config.ModifyConfig{HTTP: []config.HTTPModify{{
+	cfg := &config.Config{QUICMode: "block_for_fallback", Modify: config.ModifyConfig{HTTP: []config.HTTPModify{{
 		Host:                "*",
 		SetRequestHeaders:   map[string]string{"X-VPN-Audit": "req"},
 		SetResponseHeaders:  map[string]string{"X-VPN-Audit": "resp"},

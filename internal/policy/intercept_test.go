@@ -30,7 +30,7 @@ func TestInterceptBelongsToThePolicyFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Intercepted(addr, 443, "my.bank.example") || !p.Intercepted(addr, 443, "other.example") || p.AutoBypass() {
+	if p.Intercepted(InterceptTarget{Addr: addr, Port: 443, SNI: "my.bank.example", Protocol: InterceptTLS}) || !p.Intercepted(InterceptTarget{Addr: addr, Port: 443, SNI: "other.example", Protocol: InterceptTLS}) || p.AutoBypass() {
 		t.Fatal("the policy file section was not applied")
 	}
 	if w := p.Warnings(); len(w) != 0 {
@@ -41,7 +41,7 @@ func TestInterceptBelongsToThePolicyFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Intercepted(addr, 443, "my.bank.example") || p.AutoBypass() {
+	if p.Intercepted(InterceptTarget{Addr: addr, Port: 443, SNI: "my.bank.example", Protocol: InterceptTLS}) || p.AutoBypass() {
 		t.Fatal("an old proxy.yaml section was dropped")
 	}
 	if w := strings.Join(p.Warnings(), "\n"); !strings.Contains(w, "proxy.yaml:1") || !strings.Contains(w, "policy.yaml") {

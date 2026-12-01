@@ -104,8 +104,12 @@ func TestIntercepted(t *testing.T) {
 	ip := netip.MustParseAddr("10.1.2.3")
 	other := netip.MustParseAddr("192.0.2.9")
 
+	tlsTo := func(a netip.Addr, port uint16, sni string) InterceptTarget {
+		return InterceptTarget{Addr: a, Port: port, SNI: sni, Protocol: InterceptTLS}
+	}
+
 	all := mustCompile(t, &config.Config{})
-	if !all.Intercepted(ip, 443, "x.test") {
+	if !all.Intercepted(tlsTo(ip, 443, "x.test")) {
 		t.Error("default should intercept everything")
 	}
 
@@ -113,13 +117,13 @@ func TestIntercepted(t *testing.T) {
 		{SNI: "*.bank.test"},
 		{CIDR: "192.0.2.0/24", Ports: []int{22}},
 	}}})
-	if bypass.Intercepted(ip, 443, "www.bank.test") {
+	if bypass.Intercepted(tlsTo(ip, 443, "www.bank.test")) {
 		t.Error("bypass by SNI")
 	}
-	if bypass.Intercepted(other, 22, "") {
+	if bypass.Intercepted(InterceptTarget{Addr: other, Port: 22, Protocol: InterceptSSH}) {
 		t.Error("bypass by cidr+port")
 	}
-	if !bypass.Intercepted(other, 443, "x.test") {
+	if !bypass.Intercepted(tlsTo(other, 443, "x.test")) {
 		t.Error("non-matching flow should stay intercepted")
 	}
 
@@ -127,14 +131,115 @@ func TestIntercepted(t *testing.T) {
 		Only:   []config.ConnRule{{CIDR: "10.0.0.0/8"}},
 		Bypass: []config.ConnRule{{IP: "10.1.2.3", Ports: []int{8443}}},
 	}})
-	if !only.Intercepted(ip, 443, "") {
+	if !only.Intercepted(tlsTo(ip, 443, "")) {
 		t.Error("listed in only")
 	}
-	if only.Intercepted(other, 443, "") {
+	if only.Intercepted(tlsTo(other, 443, "")) {
 		t.Error("not listed in only")
 	}
-	if only.Intercepted(ip, 8443, "") {
+	if only.Intercepted(tlsTo(ip, 8443, "")) {
 		t.Error("bypass must win over only")
+	}
+}
+
+// 대상 선별 규칙은 목적지 CIDR·포트·도메인에 프로토콜을 조합합니다(PRD §6.4). 프로토콜은 탐지한 값이며
+// TLS 는 복호화 전 기준입니다.
+func TestInterceptProtocol(t *testing.T) {
+	ip := netip.MustParseAddr("10.1.2.3")
+	at := func(port uint16, proto, sni string) InterceptTarget {
+		return InterceptTarget{Addr: ip, Port: port, SNI: sni, Protocol: proto}
+	}
+	p, err := parse(t, "", `version: 1
+intercept:
+  only:
+    - { protocol: [tls, http] }
+    - { protocol: mysql, cidr: "10.0.0.0/8", ports: [3306] }
+  bypass:
+    - { protocol: tls, sni: "*.bank.test" }
+    - { protocol: http, ports: [8080] }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		t    InterceptTarget
+		want bool
+	}{
+		{at(443, InterceptTLS, "x.test"), true},
+		{at(80, InterceptHTTP, ""), true},
+		{at(22, InterceptSSH, ""), false},     // only 에 없는 프로토콜
+		{at(3306, InterceptMySQL, ""), true},  // 프로토콜 + CIDR + 포트
+		{at(3307, InterceptMySQL, ""), false}, // 포트가 다름
+		{at(443, InterceptTLS, "a.bank.test"), false},
+		{at(8080, InterceptHTTP, ""), false},     // http 만 bypass
+		{at(8080, InterceptTLS, "x.test"), true}, // 같은 포트의 tls 는 대상
+		{at(443, "", ""), false},                 // 미식별 프로토콜은 프로토콜 조건에 맞지 않음
+	} {
+		if got := p.Intercepted(tc.t); got != tc.want {
+			t.Errorf("Intercepted(%+v)=%v want %v", tc.t, got, tc.want)
+		}
+	}
+
+	// 클라이언트가 침묵하는 흐름은 프로토콜을 알기 전입니다. 프로토콜·SNI 조건이 있는 only 규칙은 나중에
+	// 맞을 수 있고, 그런 bypass 규칙은 아직 확정되지 않습니다.
+	if !p.MayIntercept(ip, 3306) || !p.MayIntercept(ip, 22) {
+		t.Error("protocol rules decide only once the protocol is known")
+	}
+	dest, err := parse(t, "", `version: 1
+intercept:
+  only: [{ cidr: "10.0.0.0/8" }, { sni: "*.corp.test" }]
+  bypass: [{ ports: [5432] }]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dest.MayIntercept(ip, 5432) {
+		t.Error("a destination-only bypass rule settles the flow at once")
+	}
+	other := netip.MustParseAddr("192.0.2.9")
+	if !dest.MayIntercept(other, 443) {
+		t.Error("a silent client may still send a ClientHello for an only-listed SNI")
+	}
+
+	for _, bad := range []struct{ doc, want string }{
+		{"intercept:\n  only:\n    - { protocol: smtp }\n", "policy.yaml:4"},
+		{"intercept:\n  only:\n    - { protocol: ssh, sni: \"a.test\" }\n", "sni only matches tls"},
+		{"intercept:\n  only:\n    - { protocol: [] }\n", "policy.yaml:4"},
+	} {
+		if _, err := parse(t, "", "version: 1\n"+bad.doc); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%q: err=%v, want %q", bad.doc, err, bad.want)
+		}
+	}
+}
+
+// QUIC 모드는 PRD §7.1 의 이름을 쓰고, 예전 이름은 경고와 함께 받습니다.
+func TestQUICModeNames(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                   QUICBlockForFallback,
+		"passthrough":        QUICPassthrough,
+		"block_for_fallback": QUICBlockForFallback,
+		"inspect":            QUICInspect,
+		"Inspect":            QUICInspect,
+		"block":              QUICBlockForFallback,
+		"mitm":               QUICInspect,
+	} {
+		p := mustCompile(t, &config.Config{QUICMode: in})
+		if p.QUICMode() != want {
+			t.Errorf("quic_mode %q -> %q, want %q", in, p.QUICMode(), want)
+		}
+	}
+	p, err := parse(t, "quic_mode: mitm\n", "version: 1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := strings.Join(p.Warnings(), "\n"); !strings.Contains(w, "proxy.yaml:1") || !strings.Contains(w, "inspect") {
+		t.Fatalf("warnings %q", w)
+	}
+	if p, _ = parse(t, "quic_mode: inspect\n", "version: 1\n"); len(p.Warnings()) != 0 {
+		t.Fatalf("warnings %v", p.Warnings())
+	}
+	if _, err := parse(t, "quic_mode: drop\n", "version: 1\n"); err == nil || !strings.Contains(err.Error(), "block_for_fallback") {
+		t.Fatalf("unknown mode: %v", err)
 	}
 }
 
@@ -667,10 +772,10 @@ func TestPortsAndDetectionDefaults(t *testing.T) {
 	if !p.ClientFirstPort(443) || p.ClientFirstPort(25) {
 		t.Error("client-first defaults")
 	}
-	if p.SniffTimeout().Milliseconds() != 600 {
+	if p.SniffTimeout().Milliseconds() != 300 {
 		t.Errorf("sniff default: %v", p.SniffTimeout())
 	}
-	if p.QUICMode() != "block" {
+	if p.QUICMode() != QUICBlockForFallback {
 		t.Errorf("quic default: %q", p.QUICMode())
 	}
 

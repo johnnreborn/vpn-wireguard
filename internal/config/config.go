@@ -43,9 +43,10 @@ type Config struct {
 	// 1.0·1.1 만 지원하는 서버에 접속해야 할 때만 낮춥니다(PRD §8.3).
 	UpstreamMinVersion string
 
-	// QUICMode 는 HTTP/3 동작을 제어합니다. "block"(기본값)은 UDP/443 을 거부하고
-	// Alt-Svc 를 제거해서 클라이언트가 검사 가능한 TCP 경로를 쓰게 하고, "mitm" 은 QUIC 을
-	// 종단해 역프록시하며, "passthrough" 는 그대로 통과시킵니다.
+	// QUICMode 는 QUIC(UDP/443) 처리 모드입니다(PRD §7.1). "block_for_fallback"(기본값)은 UDP/443 을
+	// 거부하고 Alt-Svc 를 제거해서 클라이언트가 검사 가능한 TCP 경로를 쓰게 하고, "inspect" 는 QUIC 을
+	// 종단해 HTTP/3 를 인스펙션하며, "passthrough" 는 그대로 통과시킵니다. 예전 이름 "block"·"mitm" 도
+	// 받습니다. 값은 policy.CanonicalQUICMode 로 정규화해서 읽으세요.
 	QUICMode string
 
 	Detection       DetectionConfig
@@ -153,7 +154,7 @@ func (s source) error(path string, err error) error {
 // DetectionConfig 는 프로토콜 내용 스니핑을 조정합니다.
 type DetectionConfig struct {
 	// SniffTimeoutMs 는 힌트가 없는 포트에서 클라이언트의 첫 바이트를 기다리는 시간을
-	// 제한합니다(기본값 600). 지원하지 않는 서버-우선 플로우가 passthrough 되기 전에
+	// 제한합니다(기본값 300, PRD §6.2). 지원하지 않는 서버-우선 플로우가 passthrough 되기 전에
 	// 지연되지 않도록 작게 유지하세요.
 	SniffTimeoutMs int `yaml:"sniff_timeout_ms"`
 	// ClientFirstPorts 는 클라이언트가 먼저 말하는(HTTP/TLS) 것으로 알려진 포트입니다.
@@ -185,13 +186,16 @@ type InterceptConfig struct {
 	AutoBypass *bool `yaml:"auto_bypass"`
 }
 
-// ConnRule 은 가로채기 대상 선별에서 목적지로 플로우를 매칭합니다. 설정된 모든 필드가
-// 일치해야 합니다.
+// ConnRule 은 가로채기 대상 선별에서 목적지와 프로토콜로 플로우를 매칭합니다(PRD §6.4). 설정된
+// 모든 필드가 일치해야 합니다.
 type ConnRule struct {
 	IP    string `yaml:"ip"`    // 정확히 일치하는 목적지 IP
 	CIDR  string `yaml:"cidr"`  // 목적지 CIDR
 	Ports []int  `yaml:"ports"` // 목적지 포트([] = 모두)
 	SNI   string `yaml:"sni"`   // TLS SNI: 정확히 일치하거나 "*.example.com"; TLS 플로우에만 적용
+	// Protocol 은 바이트로 탐지한 프로토콜입니다(복호화 전 기준): tls, http(HTTP/1.1·h2c), ssh, mysql.
+	// 하나 또는 목록으로 씁니다.
+	Protocol StringList `yaml:"protocol"`
 }
 
 // DNSConfig 는 터널 안 DNS 리졸버(터널 게이트웨이의 53 포트)를 설정합니다.
@@ -615,7 +619,7 @@ func applyEnv(c *Config) {
 		if os.Getenv("BLOCK_QUIC") == "0" {
 			c.QUICMode = "passthrough"
 		} else {
-			c.QUICMode = "block"
+			c.QUICMode = "block_for_fallback"
 		}
 	}
 }

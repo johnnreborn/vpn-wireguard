@@ -26,10 +26,20 @@ import (
 const (
 	serverVersion = "SSH-2.0-OpenSSH_8.9"
 
-	// refusedSessionTimeout 은 차단 메시지를 보여 주기 위해서만 존재하는 연결의 시간을
-	// 제한합니다. 그래서 채널을 열지 않는 클라이언트가 연결을 영원히 붙잡아 둘 수 없습니다.
+	// refusedSessionTimeout 은 차단 사유를 보여 주기 위해서만 존재하는 연결의 시간을 제한합니다.
+	// 그래서 인증을 계속 시도하는 클라이언트가 연결을 영원히 붙잡아 둘 수 없습니다.
 	refusedSessionTimeout = 30 * time.Second
+
+	defaultRefusal = "SSH access is blocked by VPN audit policy"
 )
+
+// bannerText 는 차단 사유를 SSH_MSG_USERAUTH_BANNER 본문으로 만듭니다. 줄은 CRLF 로 끝냅니다(RFC 4252 §5.4).
+func bannerText(msg string) string {
+	if msg == "" {
+		msg = defaultRefusal
+	}
+	return msg + "\r\n"
+}
 
 // peer 는 SSH 감사 레코드가 어느 연결의 누구에게 속하는지 나타내는 공통 키입니다. 모든 이벤트에
 // 같은 순서로 붙으므로 flow 레코드(src, dst)와 이어서 볼 수 있습니다.
@@ -56,85 +66,37 @@ func (p peer) channel(name string) policy.SSHRequest {
 	return policy.SSHRequest{Server: p.server, User: p.user, Channel: name}
 }
 
-// RejectConn 은 정책 메시지와 함께 SSH 연결을 거부합니다. 비밀번호를 묻지 않고 인증을
-// 성공시키므로 자격증명을 수집하지 않으며, PuTTY 같은 클라이언트는 접근 거부의 반복이나
-// 단순한 TCP reset 을 보고하는 대신 메시지를 일반 세션 출력으로 보여 주고 0 이 아닌
-// 상태로 종료합니다. 연결 레벨 차단에 사용합니다.
+// RejectConn 은 SSH 연결 전체를 정책 메시지와 함께 거부합니다(PRD §10.2). 클라이언트의 첫 인증 요청에
+// SSH_MSG_USERAUTH_BANNER 로 사유를 보낸 뒤 인증을 실패시킵니다. 남은 인증 방식으로 publickey 만 알리고
+// 키는 모두 거절하므로, 클라이언트는 비밀번호를 묻지 않고 끝나며 프록시는 자격증명을 받지 않습니다.
+// 연결 레벨 차단(연결 규칙, 업스트림 호스트 키 변경, MITM 불가 서버)에 사용합니다.
 func RejectConn(client net.Conn, dst netip.AddrPort, keyDir, msg string) {
 	defer client.Close()
 	signer, err := HostSigner(keyDir)
 	if err != nil {
 		return
 	}
-	if msg == "" {
-		msg = "Connection blocked by VPN audit policy"
+	conf := &ssh.ServerConfig{
+		ServerVersion: serverVersion,
+		// 첫 인증 요청이 어느 방식이든(none 을 건너뛰는 클라이언트도 있음) 한 번 보냅니다.
+		BannerCallback: func(ssh.ConnMetadata) string { return bannerText(msg) },
+		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+			return nil, errors.New("blocked by policy")
+		},
 	}
-	conf := &ssh.ServerConfig{ServerVersion: serverVersion, NoClientAuth: true}
 	conf.AddHostKey(signer)
 	_ = client.SetDeadline(time.Now().Add(refusedSessionTimeout))
-	sc, chans, reqs, err := ssh.NewServerConn(client, conf)
-	if err != nil {
-		return
-	}
-	defer sc.Close()
-	refuseChannels(chans, reqs, msg, newPeer(client, dst, sc.User()), func() { _ = sc.Close() })
-}
-
-// refuseChannels 는 거부한 연결의 채널마다 메시지로 응답합니다. 거부 SFTP 서버처럼 클라이언트
-// 바이트를 해석하는 경로가 있으므로, panic 이 나면 이 연결만 닫습니다(closeConn).
-func refuseChannels(chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request, msg string, p peer, closeConn func()) {
-	go ssh.DiscardRequests(reqs)
-	for nc := range chans {
-		go func() {
-			defer safe.Recover("ssh refused channel", closeConn)
-			refuseChannel(nc, msg, p)
-		}()
+	sc, _, _, err := ssh.NewServerConn(client, conf)
+	if err == nil { // 인증을 성공시키는 방식이 없으므로 일어나지 않습니다
+		_ = sc.Close()
 	}
 }
 
-// refuseChannel 은 거부된 연결의 채널 하나에 응답합니다. 클라이언트가 기대하는 형태로
-// 메시지를 전달할 수 있도록 session 채널은 수락합니다.
-func refuseChannel(nc ssh.NewChannel, msg string, p peer) {
-	if nc.ChannelType() != "session" {
-		_ = nc.Reject(ssh.Prohibited, msg)
-		return
-	}
-	ch, reqs, err := nc.Accept()
-	if err != nil {
-		return
-	}
-	for req := range reqs {
-		switch req.Type {
-		case "shell", "exec":
-			replyTo(req, true)
-			go ssh.DiscardRequests(reqs)
-			writeRefusal(ch, msg)
-			return
-		case "subsystem":
-			var s subsystemReq
-			_ = ssh.Unmarshal(req.Payload, &s)
-			go ssh.DiscardRequests(reqs)
-			if s.Name == "sftp" {
-				replyTo(req, true)
-				_, _ = io.WriteString(ch.Stderr(), msg+"\r\n")
-				_, _ = io.Copy(newSFTPBlocker(ch, msg, p), ch)
-			} else {
-				replyTo(req, false)
-				_, _ = io.WriteString(ch.Stderr(), msg+"\r\n")
-			}
-			_ = ch.Close()
-			return
-		default: // pty-req, env, window-change 등
-			replyTo(req, true)
-		}
-	}
-	_ = ch.Close()
-}
-
-// writeRefusal 은 session 채널에 차단 메시지를 전달하고 실패 종료 상태로 채널을
-// 닫습니다.
+// writeRefusal 은 session 채널 위의 차단된 shell·exec 요청에 사유를 stderr 로 보내고, 실패 종료
+// 상태(1)로 채널을 닫습니다(PRD §10.2). session 채널은 이미 열려 있으므로 채널 open 실패로는
+// 응답할 수 없습니다.
 func writeRefusal(ch ssh.Channel, msg string) {
-	_, _ = io.WriteString(ch, "\r\n"+msg+"\r\n")
+	_, _ = io.WriteString(ch.Stderr(), "\r\n"+msg+"\r\n")
 	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(exitStatus{Status: 1}))
 	_ = ch.Close()
 }
@@ -169,18 +131,26 @@ func Handle(client net.Conn, dst netip.AddrPort, store *policy.Store, keyDir str
 	}
 
 	var upstream *ssh.Client
-	refusal := "" // 비어 있지 않으면 세션 전체를 이 메시지와 함께 거부
 
 	// sessionVerdict 는 user 의 세션 전체에 대한 정책 판정입니다.
 	sessionVerdict := func(user string) policy.Verdict {
 		return store.Load().Pol.EvalSSHSession(dst, user)
 	}
-	// refuseUser 는 세션이 정책에 의해 거부되었음을 표시합니다. 메시지가 세션 출력으로
-	// 보이도록 성공시키며, 업스트림에는 절대 접속하지 않습니다.
+	// refuseUser 는 정책이 user 의 세션을 막았을 때의 인증 실패입니다(PRD §10.2). 그 사용자에게 처음
+	// 한 번 SSH_MSG_USERAUTH_BANNER 로 사유를 보내고 기록합니다. 업스트림에는 접속하지 않으며,
+	// 클라이언트가 보낸 비밀번호는 업스트림에 보내지도, 기록하지도, 보관하지도 않고 버립니다. 인증
+	// 콜백은 한 고루틴에서 차례로 불리므로 잠금이 필요 없습니다.
+	refusedUser := ""
 	refuseUser := func(user string, v policy.Verdict) (*ssh.Permissions, error) {
-		refusal = v.Message
+		err := errors.New("blocked by policy")
+		if refusedUser == user {
+			return nil, err
+		}
+		refusedUser = user
 		audit.Log("ssh", "session-blocked", newPeer(client, dst, user).kv(v.LogKV()...)...)
-		return &ssh.Permissions{}, nil
+		// 비밀번호를 계속 시도하는 클라이언트가 연결을 붙잡아 두지 못하게 합니다. 인증에 성공하면 풉니다.
+		_ = client.SetDeadline(time.Now().Add(refusedSessionTimeout))
+		return nil, &ssh.BannerError{Err: err, Message: bannerText(v.Message)}
 	}
 
 	// authUpstream 은 가로챈 비밀번호로 실제 서버에 다시 인증하며, password 와
@@ -245,8 +215,8 @@ func Handle(client net.Conn, dst netip.AddrPort, store *policy.Store, keyDir str
 
 	serverConf := &ssh.ServerConfig{
 		ServerVersion: serverVersion,
-		// 클라이언트는 "none" 을 먼저 시도하는데, 덕분에 차단된 사용자는 비밀번호를 묻지 않고도
-		// 정책 메시지를 볼 수 있습니다. 그 밖의 모든 사용자는 여기서 거부되어 평소처럼
+		// 클라이언트는 "none" 을 먼저 시도하는데, 덕분에 차단된 사용자는 비밀번호를 입력하기 전에
+		// 차단 사유를 봅니다. 모든 사용자가 여기서 실패하고, 차단되지 않은 사용자는 평소처럼
 		// password 나 keyboard-interactive 로 넘어갑니다.
 		NoClientAuth: true,
 		NoClientAuthCallback: func(meta ssh.ConnMetadata) (*ssh.Permissions, error) {
@@ -276,6 +246,9 @@ func Handle(client net.Conn, dst netip.AddrPort, store *policy.Store, keyDir str
 		// 대신 키마다 거절하면 클라이언트가 곧바로 실패하지 않고 password/keyboard-interactive
 		// 로 넘어가며, 그 시도도 기록됩니다.
 		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if v := sessionVerdict(meta.User()); v.Block {
+				return refuseUser(meta.User(), v)
+			}
 			audit.Log("ssh", "pubkey-declined", newPeer(client, dst, meta.User()).kv("keyType", key.Type())...)
 			return nil, errors.New("publickey authentication is not supported by the audit proxy; use password")
 		},
@@ -284,21 +257,22 @@ func Handle(client net.Conn, dst netip.AddrPort, store *policy.Store, keyDir str
 
 	sconn, chans, reqs, err := ssh.NewServerConn(client, serverConf)
 	if err != nil {
-		audit.Log("ssh", "handshake-fail", conn.kv("err", err.Error())...)
+		// 차단한 사용자의 인증 실패는 session-blocked 로 이미 남겼습니다.
+		if refusedUser == "" {
+			audit.Log("ssh", "handshake-fail", conn.kv("err", err.Error())...)
+		}
+		if upstream != nil {
+			_ = upstream.Close()
+		}
 		return
 	}
 	defer sconn.Close()
-
-	if refusal != "" {
-		_ = client.SetDeadline(time.Now().Add(refusedSessionTimeout))
-		refuseChannels(chans, reqs, refusal,
-			newPeer(client, dst, sconn.User()), func() { _ = sconn.Close() })
-		return
-	}
 	if upstream == nil {
 		return
 	}
 	defer upstream.Close()
+	// 차단된 사용자 이름으로 시도한 뒤 다른 사용자로 인증한 경우를 위해 거부용 시간 제한을 풉니다.
+	_ = client.SetDeadline(time.Time{})
 
 	p := newPeer(client, dst, sconn.User())
 	audit.Log("ssh", "session-open", p.kv(append([]any{"clientVersion", string(sconn.ClientVersion()),

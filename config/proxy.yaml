@@ -1,8 +1,8 @@
 # VPN 감사 프록시의 동작 설정입니다. 접근 제어 규칙은 policy.yaml 에 있습니다.
 # 수정한 뒤:  docker compose kill -s HUP vpn-proxy   (quic_mode 만 재기동이 필요합니다)
 
-# QUIC/HTTP3: block(UDP/443 거부, TCP 로 폴백) | mitm(HTTP/3 인스펙션) | passthrough
-quic_mode: block
+# QUIC/HTTP3(PRD §7.1): block_for_fallback(UDP/443 거부, TCP 의 h2 로 폴백) | inspect(HTTP/3 인스펙션) | passthrough
+quic_mode: block_for_fallback
 
 upstream_tls:
   insecure: false       # true 면 모든 업스트림 인증서 검증을 끕니다(랩 전용)
@@ -14,7 +14,7 @@ http:
   block_domain_fronting: false  # TLS SNI 와 Host 가 다른 요청을 차단할지(기본: 경고만)
 
 detection:
-  sniff_timeout_ms: 600
+  sniff_timeout_ms: 300   # 클라이언트 첫 데이터를 기다리는 시간. 지나면 서버의 첫 바이트로 판별합니다
   client_first_ports: [80, 443, 8000, 8080, 8443]
 
 # 터널 안 DNS 리졸버(10.13.13.1:53)가 질의를 전달할 업스트림입니다.

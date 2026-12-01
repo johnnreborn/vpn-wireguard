@@ -31,7 +31,7 @@ PEERS=2 ./run.sh                             # 피어 추가(접속 중인 피�
 | `PEERS` | 1 | 있어야 하는 피어 수(최대 253). 줄여도 기존 피어는 지우지 않으며, 남은 피어를 `NOTE` 로 알립니다(지우려면 `revoke`) |
 | `WG_ENDPOINT` | 자동 탐지 | 클라이언트가 접속할 호스트(포트 제외). IPv6 는 설정에 `[주소]:포트` 로 씁니다 |
 | `WG_PORT` | 51820 | UDP 리슨 포트(바꾸면 컨테이너가 다시 만들어집니다) |
-| `WG_MTU` | 1420 | 터널 MTU. 언더레이 MTU − 60(IPv4) 또는 − 80(IPv6) 이하(예: 1460 이면 1400 이하) |
+| `WG_MTU` | 1420 | 터널 MTU. 언더레이 MTU − 60(IPv4) 또는 − 80(IPv6) 이하(예: 1460 이면 IPv4 Endpoint 는 1400, IPv6 Endpoint 는 1380 이하) |
 | `HEALTH_TIMEOUT` | 180 | 헬스체크 대기 시간(초) |
 | `FOLLOW_LOGS` | 0 | 1 이면 접속 안내를 출력한 뒤 로그를 이어서 보여 줍니다(Ctrl-C 로 멈춰도 컨테이너는 유지). 0 은 안내 후 종료 코드 0 으로 끝납니다 |
 
@@ -253,15 +253,18 @@ mysql -h 172.28.0.11 -u auditor -pauditpw demo -e "DROP TABLE demo;"   # 정책�
 - 서버가 되돌려 여는 채널(원격 포워딩, **X11 `-X`, 에이전트 `-A`**)을 클라이언트에게 릴레이합니다(`reverse-channel`).
   에이전트·X11 포워딩은 `channel: [agent]`/`[x11]` 규칙으로 거부할 수 있습니다(요청·채널 양쪽에서 정책 확인).
 - **호스트 키는 고정된 Ed25519 키 하나**이며 재시작해도 같습니다. fingerprint 를 `run.sh` 출력과 CA 안내 페이지에 공개하므로
-  첫 접속의 확인 창에서 대조하고 한 번만 신뢰하면 됩니다. 실제 서버의 키 확인은 프록시가 대신합니다. 목적지별로 처음 본 키를
+  확인 창에서 대조할 fingerprint 는 하나입니다(확인 창은 SSH 클라이언트가 대상 서버마다 처음 한 번씩 띄웁니다). 실제 서버의 키 확인은 프록시가 대신합니다. 목적지별로 처음 본 키를
   `wg-config/ca/ssh_known_upstreams.json` 에 기록하고(TOFU), 달라지면 `upstream-hostkey-changed` 경고를 남깁니다.
   `ssh.block_on_host_key_change: true` 면 비밀번호를 보내기 전에 거부합니다. 정상적인 키 교체라면 그 파일에서 항목을 지우세요.
 - 대화형 셸의 **입력 줄을 감사**(`shell-input`)하고 `command_regex` 규칙을 적용합니다. 터미널이 에코하지 않는 입력(비밀번호)은
   `<redacted: not echoed>` 로 기록합니다. 프록시는 명령이 아니라 키 입력을 보는 것이므로 이 필터는 **best-effort** 입니다.
   확실한 차단이 필요하면 `channel: [shell]` 규칙으로 셸을 막으세요.
 - 차단은 `protocol: ssh` 규칙으로 합니다(§4). 채널(`shell`·`exec`·`sftp`·`subsystem`·`direct-tcpip`·`tcpip-forward`·`x11`·`agent` 등),
-  명령, 포워딩 목적지, 서버, 사용자를 조합합니다. PuTTY 등에서 오류 없이 메시지를 출력하고 `exit-status` 1 로 정리합니다.
-  채널 조건 없이 `user`/`server` 만 있는 규칙은 세션 전체를 거부하며, 비밀번호를 묻지 않고(자격증명 미수집) 메시지만 보여 줍니다.
+  명령, 포워딩 목적지, 서버, 사용자를 조합합니다. 차단한 shell·exec 는 PuTTY 등에서 오류 창 없이 사유를 stderr 로 보여 주고
+  `exit-status` 1 로 정리합니다(PRD §10.2).
+  채널 조건 없이 `user`/`server` 만 있는 규칙은 세션 전체를 거부합니다. 인증 단계에서 `SSH_MSG_USERAUTH_BANNER` 로 사유를 보낸 뒤
+  인증을 실패시키며, 업스트림에는 접속하지 않습니다. 클라이언트가 그 뒤에 비밀번호를 보내도 쓰거나 기록하지 않고 버립니다.
+  연결 규칙에 걸린 SSH 도 같은 배너를 보내되, 남은 인증 방식으로 `publickey` 만 알려 비밀번호를 묻지 않게 합니다.
 - SFTP 를 차단하면 프록시가 모든 연산을 거부하는 SFTP 서버처럼 응답합니다. 클라이언트가 치명적 오류로 끝나지 않고
   연산마다 정책 메시지를 보여 줍니다.
 - 22 외 포트의 SSH 도 배너로 자동 인식합니다.
@@ -309,12 +312,12 @@ rules:
 
 | protocol | match 키 | action | 차단 응답 |
 |---|---|---|---|
-| `any`·`tcp`·`udp` | `cidr`, `port` | `allow`, `deny` | 탐지한 프로토콜의 형식(HTTP 403, MySQL ERR, SSH 메시지, 서버-우선 텍스트 인사말), 그 밖의 TCP 는 RST, UDP·ICMP 는 ICMP prohibited |
-| `tls` | `cidr`, `port`, `sni` | `allow`, `deny` | 종단 후 안쪽 프로토콜에 맞는 응답 |
+| `any`·`tcp`·`udp` | `cidr`, `port` | `allow`, `deny` | 탐지한 프로토콜의 형식(HTTP 403, MySQL ERR, SSH 배너 후 인증 실패, 서버-우선 텍스트 인사말, TLS 는 `tls` 행과 같음), 그 밖의 TCP 는 RST, UDP·ICMP 는 ICMP prohibited |
+| `tls` | `cidr`, `port`, `sni` | `allow`, `deny` | 인스펙션 대상이면 종단 후 안쪽 프로토콜에 맞는 응답, 인스펙션하지 않는 TLS(대상 선별 밖, 수동·자동 bypass)는 TLS `access_denied` alert |
 | `http` | `method`, `host`, `path_prefix`, `path_regex` | `allow`, `block_page`(=`deny`), `redirect`(302/307, `location`) | 403 페이지 또는 리다이렉트. h2 는 해당 스트림에만 |
 | `websocket` | `http` 와 같음 | `allow`, `block_page`/`deny` | 업그레이드 거부 후 403 |
 | `mysql` | `server`, `user`, `query_regex`, `command` | `allow`, `deny` | ERR 패킷(1148/42000), 연결 유지 |
-| `ssh` | `server`, `user`, `channel`, `command_regex`, `forward_host`, `forward_port`, `subsystem` | `allow`, `deny` | 채널 거부(administratively prohibited) 또는 exec 메시지 + `exit-status` 1 |
+| `ssh` | `server`, `user`, `channel`, `command_regex`, `forward_host`, `forward_port`, `subsystem` | `allow`, `deny` | 세션: 배너 후 인증 실패. 채널 open: 채널 거부(administratively prohibited). shell·exec: stderr 메시지 + `exit-status` 1. sftp: 요청마다 `PERMISSION_DENIED`. `tcpip-forward`: 요청 실패 |
 
 - 목록 조건은 하나라도 맞으면 되고, 서로 다른 키는 모두 맞아야 합니다. 모든 대상은 `host: "*"`, `user: "*"`, `cidr: "0.0.0.0/0"` 처럼 명시합니다.
 - 평가 시점마다 해당 프로토콜의 규칙만 봅니다: 연결 수락(`any`·`tcp`·`udp`·`tls`), HTTP 요청, MySQL 쿼리, SSH 세션·채널.
@@ -334,8 +337,11 @@ rules:
 
 ### 가로채기 대상 (policy.yaml 의 `intercept`)
 
-- `intercept.only`/`bypass`: 대상 밖의 흐름은 종단하지 않고 통과시킵니다(흐름 로그 `action: bypass`, `bypass_reason`). 예전처럼
-  proxy.yaml 에 두면 경고와 함께 적용하며, 두 파일에 모두 있으면 거부합니다.
+- `intercept.only`/`bypass`: 대상 밖의 흐름은 종단하지 않고 통과시킵니다(흐름 로그 `action: bypass`, `bypass_reason`). 항목은
+  `cidr`(또는 `ip`)·`ports`·`sni`(와일드카드)·`protocol` 을 조합하며 모두 맞아야 합니다(PRD §6.4). `protocol` 은 바이트로 탐지한
+  프로토콜(`tls`·`http`·`ssh`·`mysql`, 하나 또는 목록)이고 TLS 는 복호화 전 기준입니다. 예: `only: [{protocol: [tls, http]}]`,
+  `bypass: [{protocol: ssh, cidr: "10.0.0.0/8"}]`. bypass 가 only 보다 우선합니다. 서버가 먼저 말하는 흐름(MySQL 등)은 프로토콜이
+  드러난 뒤에 판정합니다. 예전처럼 proxy.yaml 에 두면 경고와 함께 적용하며, 두 파일에 모두 있으면 거부합니다.
 - `intercept.auto_bypass`(기본 true): MITM 할 수 없는 연결을 **(피어, SNI)** 단위로 1시간 동안 통과시키도록 학습합니다(SNI 가 없으면
   목적지 IP, 피어는 공개키). 원인은 클라이언트의 인증서 거부(피닝), 업스트림의 클라이언트 인증서 요청(mTLS), ECH 를 쓰는 클라이언트의
   `ech_required` 거부, 맺을 수 없는 업스트림 TLS 입니다. 인증서 거부는 최근 프록시 인증서를 받아들인 적이 있는 피어만 학습합니다(CA 를
@@ -384,8 +390,9 @@ rules:
 
 ## 7. 추가 기능(창의성)
 
-- **HTTP/3 처리 3모드**(`QUIC_MODE`): `block`(기본, UDP/443 REJECT + `Alt-Svc` 제거로 h3 발견 차단 → 감청
-  가능한 TCP 경로 고정), `mitm`(QUIC 를 REDIRECT 해 **quic-go 기반 HTTP/3 종단·역프록시**로 감청/차단), `passthrough`.
+- **HTTP/3 처리 3모드**(`quic_mode`, PRD §7.1): `block_for_fallback`(기본, UDP/443 REJECT + `Alt-Svc` 제거로 h3 발견 차단 → 감청
+  가능한 TCP 경로 고정), `inspect`(QUIC 를 REDIRECT 해 **quic-go 기반 HTTP/3 종단·역프록시**로 감청/차단), `passthrough`.
+  예전 이름 `block`·`mitm` 도 경고와 함께 받습니다.
 - **연결 레벨 ACL**: 전 프로토콜(passthrough·UDP·ICMP 포함)을 IP/Port/SNI 로 차단, 프로토콜별 적절한 차단 응답.
 - **대상 선별**(`intercept.only`/`bypass`)과 **자동 통과**(`auto_bypass`): mTLS·인증서 피닝 앱을 수동 지정하거나, MITM 이
   불가능하다고 드러나면 그 피어에 대해 자동으로 MITM 에서 제외(HTTP 규칙이 걸릴 수 있는 호스트는 제외).
@@ -406,7 +413,7 @@ rules:
   DNS 동시 질의·대응 표, SSH TOFU 기록까지 모두 상한을 두어, 클라이언트가 많은 목적지로 연결해도 메모리·goroutine 이 무한히 늘지 않습니다.
 - **연결 단위 장애 격리**: 연결마다 띄우는 고루틴은 모두 panic 을 그 자리에서 멈추고(`internal/safe`) 그 연결만 닫습니다. 파서
   결함 하나가 모든 사용자의 터널을 끊지 않습니다. 클라이언트·서버 바이트를 해석하는 파서는 퍼징 테스트(`Fuzz*`)로 검증합니다.
-- **고정 SSH 호스트 키 + 업스트림 TOFU**: 사용자는 한 번만 신뢰하고, 실제 서버의 키 변경은 프록시가 경고·차단합니다.
+- **고정 SSH 호스트 키 + 업스트림 TOFU**: 사용자가 확인할 fingerprint 는 하나이고, 실제 서버의 키 변경은 프록시가 경고·차단합니다.
 - **피어별 감사 귀속**: 감사 레코드마다 피어 이름과 공개키를 붙입니다.
 - **레거시 TLS 호환**: ECDSA 를 못 쓰는 클라이언트에는 RSA leaf(감사 유지), 필요한 서버에만 레거시 스위트 재시도, 맺을 수 없으면 통과로 학습.
 - **민감정보 마스킹**(HTTP 헤더·MySQL 자격증명·SSH env)과 **prepared-statement 파라미터 디코딩**.
@@ -415,9 +422,9 @@ rules:
 
 ## 8. 한계 및 확장 포인트
 
-- HTTP/3(QUIC) 는 기본 `block`, 필요 시 `QUIC_MODE=mitm` 으로 **종단 MITM**(quic-go `http3`). mitm 경로는
-  UDP REDIRECT + conntrack 역변환을 쓰며 업스트림은 요청 authority 로 다이얼합니다. 연결 마이그레이션 등
-  일부 QUIC 시나리오는 범위 밖이고, 기본값은 여전히 `block` 이라 `run.sh` 안정성에 영향이 없습니다.
+- HTTP/3(QUIC) 는 기본 `block_for_fallback`, 필요 시 `quic_mode: inspect`(또는 `QUIC_MODE=inspect`)로 **종단 MITM**(quic-go `http3`).
+  inspect 경로는 UDP REDIRECT + conntrack 역변환을 쓰며 업스트림은 요청 authority 로 다이얼합니다. 연결 마이그레이션 등
+  일부 QUIC 시나리오는 범위 밖이고, 기본값은 `block_for_fallback` 이라 `run.sh` 안정성에 영향이 없습니다(기본값은 PRD §14.2 에서 미결).
 - SSH 공개키 인증은 MITM 불가(설계상) → 패스워드/keyboard-interactive 지원, 공개키 시도는 정중히 거절해 폴백 유도.
   서버가 비밀번호 계열을 아예 받지 않으면 MITM 대신 passthrough(또는 `ssh.block_uninspectable` 로 거부)합니다. 서버가 받는 방식은
   사용자 이름을 알기 전에 `root` 로 물으므로, 사용자별로 방식이 다른 서버(`Match User`)는 판정이 어긋날 수 있습니다.
@@ -427,7 +434,7 @@ rules:
 - 업스트림을 클라이언트 핸드셰이크보다 먼저 맺으므로, HTTP 규칙으로 차단할 요청도 실제 서버와 TLS 핸드셰이크까지는 합니다(요청은 전달하지 않음).
 - ECH 를 쓰는 사이트는 첫 연결이 한 번 실패한 뒤 통과합니다. 학습 키가 바깥 이름이라, 같은 바깥 이름을 쓰는 사이트는 그 피어에서 함께
   통과합니다.
-- 전송 중 UDP/443 은 `block` 모드에서 QUIC 가 아닌 UDP 서비스까지 함께 막습니다(QUIC 봉쇄의 대가). 필요하면 `passthrough` 로 두세요.
+- 전송 중 UDP/443 은 `block_for_fallback` 모드에서 QUIC 가 아닌 UDP 서비스까지 함께 막습니다(QUIC 봉쇄의 대가). 필요하면 `passthrough` 로 두세요.
 - 투명 인터셉트 특성상 커널이 먼저 SYN-ACK 를 보내므로, 닫힌 TCP 포트가 `nc -z` 에는 "열림"으로 보일 수 있습니다(연결 직후 종료). SSH 는
   인증 전에 업스트림 도달성을 확인해 비밀번호를 받지 않고 끊습니다.
 - SSH 대화형 입력 필터는 best-effort 입니다. 별칭·스크립트·`eval` 처럼 실행 시점에 만들어지는 명령은 볼 수 없고, 터미널 폭을 넘겨 줄이 바뀐 명령을
@@ -438,15 +445,14 @@ rules:
 - MySQL 은 `mysql.max_query_bytes`(기본 64 MiB) 이하의 쿼리만 검사합니다. 그보다 큰 쿼리는 가용성을 위해 검사 없이 릴레이하므로
   차단 규칙이 적용되지 않습니다(그 사실은 `inspected:false` 로 로깅). 상한을 올리면 더 큰 쿼리까지 검사하지만 그만큼 버퍼 메모리를 씁니다.
 - SSH 호스트 키가 하나이므로 클라이언트는 서버가 달라도 같은 키를 봅니다. 서버 구분과 키 변경 감지는 프록시의 TOFU 기록이 맡습니다.
-  세션 전체를 거부하는 `ssh` 규칙은 PRD §10.2 의 `USERAUTH_BANNER` 후 인증 실패가 아니라, 비밀번호를 묻지 않고 세션 출력으로 사유를 보여 줍니다.
-- `quic_mode` 값은 `block`·`mitm`·`passthrough` 입니다(PRD 의 `block_for_fallback`·`inspect` 에 해당).
-- `intercept` 의 대상 조건에는 프로토콜이 없습니다(PRD §6.4 중 CIDR·포트·도메인만).
+- 사용자별로 세션을 거부하는 `ssh` 규칙은 사용자 이름을 인증 단계에서야 알 수 있으므로, 배너를 보낸 뒤에도 클라이언트가 비밀번호를
+  물을 수 있습니다(입력해도 버리며 인증은 실패). 연결 전체 차단은 비밀번호를 묻지 않습니다.
 - 업스트림에 레거시 스위트(정적 RSA·3DES)를 쓰는 것은 그것 없이는 맺을 수 없는 서버에만이며, 순방향 비밀성이 없는 그 연결은 서버
   자체의 한계입니다. 클라이언트 구간의 레거시 스위트는 WireGuard 터널 안에서만 쓰입니다.
 - 서버가 받는 SSH 인증 방식 확인은 사용자 이름을 알기 전 `root` 로 질의하므로, `Match User` 로 사용자마다 방식이 다른 서버는 passthrough
   판정이 어긋날 수 있습니다.
 - QUIC 모드는 **부팅 때** 정해집니다(방화벽 규칙 때문). 우선순위: `QUIC_MODE` 환경변수 → 레거시 `BLOCK_QUIC` → `proxy.yaml` 의
-  `quic_mode` → 기본 `block`. 리로드로는 바뀌지 않습니다. `mitm` 모드의 h3 는 원 목적지 IP 를 복원할 수 없어 IP/CIDR ACL 과
+  `quic_mode` → 기본 `block_for_fallback`. 리로드로는 바뀌지 않습니다. `inspect` 모드의 h3 는 원 목적지 IP 를 복원할 수 없어 IP/CIDR ACL 과
   `intercept.bypass` 가 적용되지 않습니다(SNI·포트 기반 차단은 적용됨).
 - h2c 는 prior-knowledge(preface) 와 `Upgrade: h2c` 방식을 **모두 지원**합니다(`x/net/http2/h2c`).
 - **IPv6 egress 는 opt-in, 풀터널은 항상**: 기본 compose 네트워크는 IPv4 전용이라 v6 비지원 호스트에서도 `run.sh` 가
@@ -473,7 +479,7 @@ internal/transparent/        # prefix 재생 · 먼저 말하는 쪽 판별 · C
 internal/detect/             # 프로토콜 탐지
 internal/tlsmitm/            # 로컬 CA · 동적 leaf 인증서
 internal/httpproxy/          # HTTP/1.1·h2·h2c·SSE·WS · 정책 · 감사/변조
-internal/quicproxy/          # HTTP/3(QUIC) 종단 MITM (QUIC_MODE=mitm)
+internal/quicproxy/          # HTTP/3(QUIC) 종단 MITM (quic_mode: inspect)
 internal/mysqlproxy/         # MySQL 핸드셰이크 릴레이 · 쿼리 감사/차단/변조 · stmt 파라미터
 internal/sshproxy/           # SSH MITM · 채널/SFTP/포워딩 감사/차단/변조 · 대화형 입력 감사
 internal/nontcp/             # UDP·ICMP 흐름 감사 · ACL 방화벽 규칙

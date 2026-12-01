@@ -20,7 +20,7 @@ services:
       HOST_UID: "${HOST_UID:--1}"
       HOST_GID: "${HOST_GID:--1}"
       PROXY_UPSTREAM_INSECURE: "${PROXY_UPSTREAM_INSECURE:-0}"
-      # QUIC/HTTP3: block (default) | mitm | passthrough. Leave both unset to take
+      # QUIC/HTTP3: block_for_fallback (default) | inspect | passthrough. Leave both unset to take
       # the mode from config/proxy.yaml "quic_mode"; QUIC_MODE here overrides it.
       QUIC_MODE: "${QUIC_MODE:-}"
       BLOCK_QUIC: "${BLOCK_QUIC:-}"

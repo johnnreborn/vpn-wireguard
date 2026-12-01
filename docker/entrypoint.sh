@@ -42,18 +42,29 @@ if [ "$HOST_UID" -ge 0 ] 2>/dev/null; then
 fi
 chmod 755 /certs
 
-# QUIC/HTTP3 handling: block | mitm | passthrough. Precedence: the QUIC_MODE env
-# wins; else the legacy BLOCK_QUIC env; else quic_mode in proxy.yaml (read via the
-# binary, since the firewall rules below must match what the proxy enforces); else
-# block. Exported so the proxy and the firewall always agree.
+# QUIC/HTTP3 handling (PRD 7.1): passthrough | block_for_fallback | inspect.
+# Precedence: the QUIC_MODE env wins; else the legacy BLOCK_QUIC env; else
+# quic_mode in proxy.yaml (read via the binary, since the firewall rules below must
+# match what the proxy enforces); else block_for_fallback. The old names block and
+# mitm are still accepted. Exported (normalised) so the proxy and the firewall
+# always agree.
 if [ -z "${QUIC_MODE:-}" ]; then
   if [ -n "${BLOCK_QUIC:-}" ]; then
-    [ "${BLOCK_QUIC}" = "0" ] && QUIC_MODE=passthrough || QUIC_MODE=block
+    [ "${BLOCK_QUIC}" = "0" ] && QUIC_MODE=passthrough || QUIC_MODE=block_for_fallback
   else
-    QUIC_MODE="$(vpnproxy --print-quic-mode --settings "$SETTINGS" --config "$POLICY" --ca-dir "$CADIR" 2>/dev/null || echo block)"
+    QUIC_MODE="$(vpnproxy --print-quic-mode --settings "$SETTINGS" --config "$POLICY" --ca-dir "$CADIR" 2>/dev/null || echo block_for_fallback)"
   fi
 fi
-case "$QUIC_MODE" in block|mitm|passthrough) ;; *) QUIC_MODE=block ;; esac
+QUIC_MODE="$(printf '%s' "$QUIC_MODE" | tr 'A-Z' 'a-z')"
+case "$QUIC_MODE" in
+  block) QUIC_MODE=block_for_fallback ;;
+  mitm) QUIC_MODE=inspect ;;
+  passthrough|block_for_fallback|inspect) ;;
+  *)
+    echo "WARN: unknown QUIC_MODE '$QUIC_MODE'; using block_for_fallback" >&2
+    QUIC_MODE=block_for_fallback
+    ;;
+esac
 export QUIC_MODE
 
 # --- IPv6 egress detection --------------------------------------------------
@@ -124,13 +135,13 @@ add_rule FORWARD -i "$WG_IF" -j VPN_GUARD
 add_rule FORWARD -i "$WG_IF" -j VPN_ACL
 
 # QUIC/HTTP3 (UDP/443):
-#   block       -> REJECT so clients fall back to the inspectable TCP+TLS path
-#   mitm        -> REDIRECT to the HTTP/3 MITM listener (conntrack un-NATs replies)
-#   passthrough -> leave untouched
+#   block_for_fallback -> REJECT so clients fall back to the inspectable TCP+TLS path
+#   inspect            -> REDIRECT to the HTTP/3 MITM listener (conntrack un-NATs replies)
+#   passthrough        -> leave untouched
 QUIC_REDIRECT=0
 case "$QUIC_MODE" in
-  block) add_rule FORWARD -i "$WG_IF" -p udp --dport 443 -j REJECT ;;
-  mitm)  QUIC_REDIRECT=1 ;;
+  block_for_fallback) add_rule FORWARD -i "$WG_IF" -p udp --dport 443 -j REJECT ;;
+  inspect) QUIC_REDIRECT=1 ;;
 esac
 
 add_rule FORWARD -i "$WG_IF" -j ACCEPT
@@ -184,8 +195,8 @@ if [ "$HAS_V6" = 1 ]; then
   add_rule6 FORWARD -i "$WG_IF" -j VPN_GUARD
   add_rule6 FORWARD -i "$WG_IF" -j VPN_ACL
   case "$QUIC_MODE" in
-    block) add_rule6 FORWARD -i "$WG_IF" -p udp --dport 443 -j REJECT ;;
-    mitm)  add_nat6 PREROUTING -i "$WG_IF" -p udp --dport 443 -j REDIRECT --to-ports "$QUIC_PORT" ;;
+    block_for_fallback) add_rule6 FORWARD -i "$WG_IF" -p udp --dport 443 -j REJECT ;;
+    inspect) add_nat6 PREROUTING -i "$WG_IF" -p udp --dport 443 -j REDIRECT --to-ports "$QUIC_PORT" ;;
   esac
   add_rule6 FORWARD -i "$WG_IF" -j ACCEPT
   add_rule6 FORWARD -o "$WG_IF" -j ACCEPT

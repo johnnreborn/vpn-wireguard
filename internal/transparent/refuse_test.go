@@ -1,10 +1,12 @@
 package transparent
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -45,6 +47,28 @@ func TestCloseAfterReplyDeliversReply(t *testing.T) {
 	}
 	if string(got) != "421 blocked\r\n" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// 인스펙션하지 않는 TLS 의 차단은 인증서 없이 access_denied alert 로 끝나야 합니다(PRD §10.2). TLS 1.2·1.3
+// 클라이언트 모두 협상 전의 TLS 1.0 레코드 버전 alert 를 받아들여야 합니다.
+func TestRejectTLSSendsAccessDenied(t *testing.T) {
+	for _, maxVer := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		cli, srv := tcpPair(t)
+		go func() {
+			hello, conn := PeekHello(srv, 3*time.Second)
+			if hello == nil {
+				t.Error("no ClientHello")
+			}
+			RejectTLS(conn)
+		}()
+		c := tls.Client(cli, &tls.Config{ServerName: "blocked.test", MaxVersion: maxVer})
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		err := c.Handshake()
+		c.Close()
+		if err == nil || !strings.Contains(err.Error(), "access denied") {
+			t.Fatalf("max %#x: handshake err=%v, want an access_denied alert", maxVer, err)
+		}
 	}
 }
 

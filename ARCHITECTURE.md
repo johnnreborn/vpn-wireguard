@@ -21,7 +21,7 @@ VPN Audit Proxy의 내부 구조·데이터 흐름·설계 판단을 정리한 �
 │   이언트      │◀───────────────────────│        │                                                          │
 └──────────────┘  full-tunnel 0.0.0.0/0  │  iptables PREROUTING -i wg0 -p tcp -j REDIRECT --to 8888         │
                   + ::/0                  │  ip6tables PREROUTING -i wg0 -p tcp -j REDIRECT --to 8888        │
-                                          │  (QUIC_MODE=mitm: udp/443 REDIRECT --to 8889)                   │
+                                          │  (quic_mode inspect: udp/443 REDIRECT --to 8889)                │
                                           │        │                                                          │
                                           │        ▼                                                          │
                                           │  ┌───────────────────────── cmd/proxy (dispatcher) ──────────┐  │
@@ -34,7 +34,7 @@ VPN Audit Proxy의 내부 구조·데이터 흐름·설계 판단을 정리한 �
                                           │  │   ├ SSH   → sshproxy.Handle                                 │  │
                                           │  │   └ 그 외 → transparent.Passthrough                         │  │
                                           │  └─────────────────────────────┬──────────────────────────────┘  │
-                                          │  (별도) quicproxy — HTTP/3 UDP :8889 (QUIC_MODE=mitm)            │
+                                          │  (별도) quicproxy — HTTP/3 UDP :8889 (quic_mode inspect)         │
                                           │  (별도) nontcp — wg0 패킷 소켓 감사 + VPN_GUARD·VPN_ACL 체인       │
                                           │  10.13.13.1 — DNS(:53) · CA 안내 페이지/관리 화면(:80)           │
                                           │                MASQUERADE │ (eth0)                                │
@@ -56,7 +56,7 @@ VPN Audit Proxy의 내부 구조·데이터 흐름·설계 판단을 정리한 �
 | wg0 주소 | `10.13.13.1/24`, `fd00:13::1/64` | 피어 N 은 `10.13.13.(N+1)`, `fd00:13::(N+1)` 로 고정 |
 | 터널 서비스 | `10.13.13.1:53`(DNS, UDP·TCP), `:80`(CA 안내·관리) | `internal/dnsproxy`, `internal/portal` |
 | 투명 프록시(TCP) | `:8888` | iptables REDIRECT 대상 |
-| HTTP/3 프록시(UDP) | `:8889` | `QUIC_MODE=mitm` 일 때만 |
+| HTTP/3 프록시(UDP) | `:8889` | `quic_mode: inspect` 일 때만 |
 | 컨트롤 소켓 | `/run/vpnproxy/control.sock` | `vpnproxy ctl`(provision·revoke·reissue·info·health) |
 | 볼륨 | `/config`(비공개 상태), `/clients`, `/certs`, `/logs`, `/etc/vpnproxy`(읽기 전용) | `./wg-config`, `./clients`, `./certs`, `./logs`, `./config` |
 | Docker 네트워크 | `172.28.0.0/16` (기본), `fd28:28:28::/64` (opt-in) | v6 는 `docker-compose.ipv6.yml` 오버레이 |
@@ -75,8 +75,9 @@ VPN Audit Proxy의 내부 구조·데이터 흐름·설계 판단을 정리한 �
   - `VPN_ACL`: 정책의 `any`/`udp` 연결 규칙(`nontcp.ApplyACL`). 허용 규칙은 `RETURN` 입니다.
 - `filter INPUT -i wg0 -j VPN_INPUT`: REDIRECT 된 연결, 게이트웨이의 DNS·웹·ping, 프록시 포트(RST 하고 기록)만 받고 나머지는 거부합니다.
   게이트웨이 주소는 `wg0` 와 `lo` 밖의 인터페이스에서는 버립니다.
-- QUIC(UDP/443): `block`→FORWARD REJECT, `mitm`→`REDIRECT --to-ports 8889`, `passthrough`→무처리. 모드는 부팅 시
-  `QUIC_MODE`→`BLOCK_QUIC`→`vpnproxy --print-quic-mode`(proxy.yaml `quic_mode`)→block 순으로 정해 방화벽과 프록시가 일치합니다.
+- QUIC(UDP/443, PRD §7.1): `block_for_fallback`→FORWARD REJECT, `inspect`→`REDIRECT --to-ports 8889`, `passthrough`→무처리. 모드는 부팅 시
+  `QUIC_MODE`→`BLOCK_QUIC`→`vpnproxy --print-quic-mode`(proxy.yaml `quic_mode`)→`block_for_fallback` 순으로 정하고, 예전 이름(`block`·`mitm`)을
+  정규화해 내보내므로 방화벽과 프록시가 일치합니다.
 - **IPv6 는 항상 터널로, 처리는 외부 경로에 따라**: 피어 설정은 언제나 v6 주소(ULA)와 `::/0` 을 담습니다. 빼면 IPv6 가 있는
   클라이언트(macOS·iOS·Linux)의 v6 가 VPN 을 우회해 감사·정책 밖으로 나갑니다. 외부 경로(`ip -6 route show default` + ip6tables)가
   있으면 v6 REDIRECT/forwarding 으로 IPv4 와 똑같이 가로채고, 없으면 `nat PREROUTING -i wg0 -j REDIRECT` 로 로컬로 돌린 뒤
@@ -123,7 +124,7 @@ internal/detect/         형식 기반 프로토콜 분류(Classify) + 서버 �
 internal/tlsmitm/        로컬 Root CA 적재/생성, SNI 별 leaf 인증서 동적 발급(공유 ECDSA P-256 키, 쓸 수 없는 클라이언트용 RSA-2048, 7일)·크기 상한 LRU 캐시,
                          호환 스위트 목록(Modern/CompatCipherSuites).
 internal/httpproxy/      TLS 종단 MITM, HTTP/1.1·h2·h2c·SSE·WebSocket 역프록시, 정책·감사·변조(auditRT).
-internal/quicproxy/      HTTP/3(QUIC) 종단 MITM(quic-go http3). QUIC_MODE=mitm 전용.
+internal/quicproxy/      HTTP/3(QUIC) 종단 MITM(quic-go http3). quic_mode inspect 전용.
 internal/mysqlproxy/     MySQL 핸드셰이크 릴레이, 쿼리 감사/차단/변조, prepared-stmt 파라미터 디코딩.
 internal/sshproxy/       SSH MITM(패스워드/keyboard-interactive, 고정 호스트 키 + 업스트림 TOFU), MITM 가능 여부 사전 확인(CheckUpstream),
                          세션/SFTP/포워딩(에이전트·X11 포함) 감사·차단·변조, 대화형 입력 감사.
@@ -151,22 +152,26 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
    `flow_id` 를 만들고 host 를 SNI → 이 피어의 DNS 대응 → 목적지 IP 순으로 정합니다.
 2. **정책 스냅샷 로드** — `store.Load()` 로 현재 `{Cfg, Pol}` 스냅샷을 읽습니다(락 없는 atomic read).
 3. **클라이언트 첫 바이트 대기** — `transparent.ReadPrefixUntil` + `detect.Classify`. 포트와 무관합니다.
-   - 대기 시간: 기본 `sniff_timeout_ms`(600ms), client-first 힌트 포트(80/443/…)는 5s, MySQL 포트는 0(클라이언트가 greeting 을 기다리므로).
+   - 대기 시간: 기본 `sniff_timeout_ms`(300ms, PRD §6.2), client-first 힌트 포트(80/443/…)는 5s, MySQL 포트는 0(클라이언트가 greeting 을 기다리므로).
    - 첫 바이트가 도착했는데 아직 판단할 수 없으면(`NeedMore`) 읽을 때마다 5s 씩 더 기다립니다.
 4. **판단**
-   - **바이트가 있으면** `serveClientFirst`: TLS 면 `PeekHello` 로 ClientHello(SNI, 지원 알고리즘)를 먼저 읽고(재생 가능), ACL → 대상 선별 → 자동 통과 →
-     ECDSA·RSA leaf 를 모두 쓸 수 없는 클라이언트 통과(`CA.ClientSupportsLeaf`) → 핸들러 순.
-   - **침묵하면** `serveSilent`: ACL(차단이면 업스트림에 **연결하지 않음**, 포트 힌트로 MySQL ERR/SSH 메시지/종료) → 대상 선별 →
-     업스트림 연결 후 `transparent.FirstSpeaker` 로 **시간 제한 없이** 먼저 말하는 쪽을 기다립니다.
-     - 서버가 먼저: MySQL greeting → `mysqlproxy.Handle`, `SSH-` 배너 → `sshproxy.Handle`, 그 외 → 무변조 splice(지연 없음).
+   - **바이트가 있으면** `serveClientFirst`: TLS 면 `PeekHello` 로 ClientHello(SNI, 지원 알고리즘)를 먼저 읽고(재생 가능), 먼저 인스펙션 여부를
+     정합니다(`bypassReason`: 대상 선별 → 자동 통과 → ECDSA·RSA leaf 를 모두 쓸 수 없는 클라이언트(`CA.ClientSupportsLeaf`)). 그다음 ACL →
+     통과(bypass) 또는 핸들러 순. 인스펙션 여부를 ACL 보다 먼저 정하는 것은 차단 응답이 그것에 따라 달라지기 때문입니다(5번).
+   - **침묵하면** `serveSilent`: ACL(차단이면 업스트림에 **연결하지 않음**, 포트 힌트로 MySQL ERR/SSH 배너 후 인증 실패/종료) →
+     `Pol.MayIntercept`(어떤 프로토콜로 드러나도 대상이 아니면 바로 통과) → 업스트림 연결 후 `transparent.FirstSpeaker` 로 **시간 제한 없이**
+     먼저 말하는 쪽을 기다립니다.
+     - 서버가 먼저: MySQL greeting·`SSH-` 배너면 그 프로토콜로 대상 선별을 평가해, 대상이 아니면 이미 연결한 업스트림과 무변조 splice,
+       대상이면 `mysqlproxy.Handle`·`sshproxy.Handle`. 그 외 → 무변조 splice(지연 없음).
      - 클라이언트가 먼저: 이어서 분류. 인식되면 `serveClientFirst` 로, 아니면 splice.
 5. **연결 규칙** — `Pol.EvalConn(...)`(any·tcp·tls 규칙) 이 차단이면 탐지한 프로토콜의 형식으로 차단 응답:
-   HTTP/1.1→403 페이지, h2c→HTTP/2 403(`WriteBlockedH2`), TLS→종단 후 안쪽에 맞게(`WriteBlockedTLS`: ALPN 이나 첫 바이트가 HTTP 면 403,
-   IMAPS 등 서버-우선 텍스트 프로토콜은 거부 인사말, 그 밖은 close_notify), MySQL→ERR(1045), SSH→메시지 + `exit-status` 1,
+   HTTP/1.1→403 페이지, h2c→HTTP/2 403(`WriteBlockedH2`), 인스펙션 대상 TLS→종단 후 안쪽에 맞게(`WriteBlockedTLS`: ALPN 이나 첫 바이트가
+   HTTP 면 403, IMAPS 등 서버-우선 텍스트 프로토콜은 거부 인사말, 그 밖은 close_notify), 인스펙션하지 않는 TLS→프록시 인증서 없이 TLS
+   `access_denied` alert(`transparent.RejectTLS`, PRD §10.2), MySQL→ERR(1045), SSH→`SSH_MSG_USERAUTH_BANNER` 후 인증 실패(`sshproxy.RejectConn`),
    그 밖의 TCP→포트로 알 수 있는 서버-우선 텍스트 프로토콜(FTP·SMTP·POP3·IMAP·Telnet)이면 `refusal.Greeting`(421·554·-ERR·* BYE·텍스트),
    아니면 RST(`transparent.Reset`). 응답 뒤에는 `transparent.CloseAfterReply` 로 쓰기를 먼저 닫고 남은 입력을 비웁니다. 읽지 않은 입력이
    남은 채 닫으면 커널이 RST 를 보내 응답이 버려질 수 있습니다.
-6. **대상 선별** — `Pol.Intercepted(ip, port, sni)` 가 false 면 무변조 passthrough(흐름 로그는 남김).
+6. **대상 선별** — `Pol.Intercepted(InterceptTarget{ip, port, sni, protocol})`(PRD §6.4)가 false 거나 자동 통과 대상이면 무변조 passthrough(흐름 로그는 남김).
 7. **핸들러 디스패치** — TLS/HTTP/MySQL/SSH/Passthrough 로 분기. SSH 는 `Pol.SSHIntercept()` 가 false 면 passthrough.
 
 왜 이렇게 나눴는가: 스니핑 타임아웃이 곧 "감사 포기"이면 첫 바이트를 늦추는 것만으로 정책을 피할 수 있습니다. 여기서 타임아웃은 **언제 업스트림을
@@ -285,7 +290,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
       첫 출력 전에 풀기에 실패하면 원본을 그대로 보냅니다. 업스트림이 중간에 끊긴 오류는 EOF 로 바꾸지 않고 전달합니다.
       **chunked/이벤트스트림은 `streamReplacer` 로 스트리밍 치환**
       (리터럴만, 경계 걸친 매치 처리, 즉시 플러시)하여 버퍼링 지연 없이 SSE 까지 변조 가능. **본문 없는 응답(HEAD·1xx·204·304)은 미변경**.
-    - `Alt-Svc` 제거(`QUIC_MODE=block` 일 때) — 클라이언트의 h3 전환 차단.
+    - `Alt-Svc` 제거(`block_for_fallback` 모드일 때) — 클라이언트의 h3 전환 차단.
     - URL·메서드·헤더·상태·본문 앞부분(4KB)을 JSON 감사 로깅. 헤더는 양 끝이 보낸 그대로(`reqHeaders` 는 `proxyHandler` 가 요청 컨텍스트에
       담아 둔 클라이언트 원본, `respHeaders` 는 업스트림 원본, 이름 순) 남기고, 프록시가 바꾼 끝-대-끝 헤더는 `reqHeadersChanged`·
       `respHeadersChanged` 로 따로 남깁니다(hop-by-hop 제외). 모든 이벤트에 `src`(클라이언트 주소). 민감 헤더는 이름으로,
@@ -377,10 +382,14 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   모델(`termLine`)로 재구성해 판단합니다. 일치하면 줄을 지우고(`Ctrl-E Ctrl-U`) 메시지를 보여 줍니다. 에코되지 않은 입력은 비밀번호로 보고 마스킹하며, 전체 화면 프로그램
   (대체 화면) 안에서는 동작하지 않습니다. 터미널이 없으면 줄 단위입니다. `exec` 의 stdin 은 바이너리일 수 있어 터미널이 없으면 건드리지 않습니다.
 - SFTP 차단(`sftpBlocker`): 요청을 거절하면 클라이언트가 설명 없이 치명적 오류로 끝나므로, 버전 협상과 경로 정규화만 허용하고 나머지 연산을 메시지와 함께 거부합니다.
-- 연결 거부(ACL)와 세션 전체를 거부하는 `ssh` 규칙(채널 조건 없음)은 `none` 인증을 허용해 **비밀번호를 묻지 않고**(자격증명 미수집, 업스트림 미접속) 세션 출력으로 메시지를 보여 줍니다.
+- 차단 응답(PRD §10.2): 세션 전체를 거부하는 `ssh` 규칙(채널 조건 없음)은 인증 콜백에서 `ssh.BannerError` 를 돌려 사용자마다 한 번
+  `SSH_MSG_USERAUTH_BANNER` 로 사유를 보내고 인증을 실패시킵니다(업스트림 미접속, 이후 비밀번호는 버림). 연결 거부(ACL·호스트 키 변경·MITM
+  불가 서버, `RejectConn`)는 `BannerCallback` 으로 사유를 보내고 남은 방식으로 `publickey` 만 알려 비밀번호를 묻지 않게 합니다. 채널 open
+  (`direct-tcpip`·되돌려 여는 채널)은 `OPEN_FAILURE`(administratively prohibited), `tcpip-forward` 는 `REQUEST_FAILURE`, session 위의
+  shell·exec 는 stderr 메시지 + `exit-status` 1(`writeRefusal`), sftp 는 위의 `sftpBlocker` 입니다.
 
 ### 6.5 HTTP/3 / QUIC (`quicproxy`, 선택)
-- `QUIC_MODE=mitm` 에서만 활성. UDP/443 을 `:8889` 로 REDIRECT(conntrack 가 응답을 역변환).
+- `quic_mode: inspect` 에서만 활성. UDP/443 을 `:8889` 로 REDIRECT(conntrack 가 응답을 역변환).
 - `http3.Server` + `GetConfigForClient` 로 SNI 별 인증서 발급 종단, `httputil.ReverseProxy`(`Rewrite`) +
   `http3.Transport` 로 업스트림을 **요청 authority 기준** h3 다이얼(포트 누락 시 `:443` 보정). authority 를 해석한 주소가 이 리스너
   자신(로컬 주소의 같은 포트)이면 다이얼을 거절합니다(자기 자신으로의 재귀 방지). 업스트림 인증서는 TCP 경로와 같은
@@ -389,7 +398,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   `block`/`redirect`/변조, 압축 처리와 SNI≠Host 검사가 h1/h2 와 동일합니다. h3 전용으로는 연결 레벨 ACL(`aclRT`, authority·SNI 기준)을
   앞에 둡니다. 업스트림 다이얼에는 내부망 보호도 적용합니다. 클라이언트가 authority 에 내부 주소를 적어 프록시를 통해
   내부망에 닿을 수 있기 때문입니다. 차단은 HTML 차단 페이지로 응답합니다.
-- 기본값 `block`(REJECT + Alt-Svc 제거)·`passthrough` 와 3-way 선택. 기본이 block 이라 미검증 mitm
+- 기본값 `block_for_fallback`(REJECT + Alt-Svc 제거)·`passthrough` 와 3-way 선택. 기본이 block_for_fallback 이라 미검증 inspect
   경로가 `run.sh` 안정성에 영향을 주지 않음.
 
 ### 6.6 Passthrough (`transparent.Passthrough`)
@@ -426,8 +435,11 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
     제외 판단에 씀).
   - MySQL `query_regex` 는 원문과 `NormalizeSQL` 형태에, `command` 는 정규화한 각 문장의 첫 키워드에 적용합니다.
 - **변조**(`modify`): 일치하는 항목을 모두 병합합니다(접근 제어가 아님).
-- **대상 선별**(`intercept`, 정책 파일): `only`/`bypass`(`bypass` 우선) + `auto_bypass`. 예전 위치(proxy.yaml)도 받되 경고하고, 두 곳에 다
-  있으면 거부합니다. 자동 학습은 (피어, SNI) 단위 1시간이며, HTTP 규칙 대상 호스트에는 적용하지 않고, 리로드 때 비웁니다(§6.1).
+- **대상 선별**(`intercept`, 정책 파일, PRD §6.4): `only`/`bypass`(`bypass` 우선) + `auto_bypass`. 항목은 CIDR·포트·SNI·`protocol`
+  (`tls`·`http`·`ssh`·`mysql`, 바이트로 탐지한 값)의 조합입니다. tls 없이 `sni` 를 쓴 항목은 절대 맞지 않으므로 거부합니다. 프로토콜을 모르는
+  침묵 흐름은 `MayIntercept` 로 먼저 거르고(목적지만 보는 bypass 는 확정, 프로토콜·SNI 조건이 있는 only 는 "맞을 수 있음") 프로토콜이
+  드러난 뒤 `Intercepted` 로 판정합니다. 그래서 침묵하다가 ClientHello 를 보내는 클라이언트도 SNI 규칙으로 선별됩니다. 예전 위치(proxy.yaml)도
+  받되 경고하고, 두 곳에 다 있으면 거부합니다. 자동 학습은 (피어, SNI) 단위 1시간이며, HTTP 규칙 대상 호스트에는 적용하지 않고, 리로드 때 비웁니다(§6.1).
 - **redaction**: SQL 자격증명·SSH 민감 env·셸 인라인 자격증명을 내장 패턴으로 마스킹.
 - **핫 리로드**: `SIGHUP` → `BuildSnapshot` 재컴파일 → 성공 시 `Store.Store` 로 원자 교체하고 `VPN_GUARD`·`VPN_ACL`·로그 설정 갱신,
   실패 시 **기존 정책 유지**(운영 중 실수로 감사가 꺼지지 않음).
@@ -482,7 +494,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 | 형식 기반 분류 + 먼저 말하는 쪽 판별 | 포트와 무관하게 식별, server-first 교착 방지, 시간 끌기로 감사 회피 불가, 유사 프로토콜 오탐 방지. |
 | 불변 스냅샷 + atomic 교체 | 락 없는 핫 리로드, 진행 중 연결 일관성. |
 | 비-HTTP TLS opaque relay | 감청 구조 유지하되 미지원 앱 파싱 생략으로 가용성 확보. |
-| QUIC 기본 block | 완전 종단 MITM 의 인프라 리스크를 피하면서 트래픽을 감청 가능한 경로로 유도. mitm 은 opt-in. |
+| QUIC 기본 block_for_fallback | 완전 종단 MITM 의 인프라 리스크를 피하면서 트래픽을 감청 가능한 경로로 유도. inspect 는 opt-in(PRD §14.2 미결). |
 | 압축은 원본 전달, 로깅·변조 때만 디코딩 | PRD §9.1. 요청을 바꾸지 않고 터널 구간도 압축을 유지. 대가는 br·zstd 의존성(`andybalholm/brotli`, `klauspost/compress`). |
 | ALPN 은 업스트림 선행 핸드셰이크로 결정 | PRD §8.2. 양쪽 HTTP 버전이 같음(h2 클라이언트·h1 서버 불일치로 WebSocket 등이 깨지지 않음). |
 | 패킷 소켓 + 방화벽(비 TCP) | 커널 모듈(TPROXY·NFQUEUE) 의존 없이 동작하고, 실패해도 포워딩에 영향 없음. |
@@ -498,7 +510,7 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
 | 접속 설정은 상태 파일 + `ctl provision` | 환경 변수로 두면 값이 바뀔 때 컨테이너가 다시 만들어져 모든 세션이 끊김. |
 | monitor 규칙은 평가를 멈추지 않음 | dry-run 규칙을 추가하는 것만으로 아래의 차단 규칙이 꺼지면 안 됨. |
 | 대용량 MySQL 쿼리는 무검사 릴레이 | 서버라면 받아들였을 쿼리를 상한 때문에 끊지 않음(가용성). 검사 못 한 사실은 로그로 남김. |
-| SSH 호스트 키는 고정 하나 + 업스트림 TOFU | 사용자가 공개된 fingerprint 를 한 번만 신뢰(PRD §4.3). 사라지는 "실제 서버 키 변경" 신호는 프록시가 TOFU 로 경고·차단. |
+| SSH 호스트 키는 고정 하나 + 업스트림 TOFU | 사용자가 확인할 fingerprint 가 하나(PRD §4.3, 확인 창은 대상 서버마다 처음 한 번). 사라지는 "실제 서버 키 변경" 신호는 프록시가 TOFU 로 경고·차단. |
 | 캐시·연결 상한(cert LRU, PROXY_MAX_CONNS, host-key) | 클라이언트가 좌우하는 자원 증가를 막아 메모리·goroutine 을 묶음. |
 | 연결 단위 panic 격리 + 파서 퍼징 | 파서 결함 하나(실제로 인증 전 MySQL 길이 오버플로가 있었음)가 모든 사용자의 터널을 끊지 않게 함. |
 | 레거시 TLS: ECDSA 불가 클라이언트에는 RSA leaf, 레거시 스위트는 필요한 서버에만 | 암호 스위트를 골라 감사를 피할 수 없게 함(PRD §8.1). RSA 키는 필요할 때만 만듦. 가용성과 최신 상대의 보안 수준을 함께 지킴. |
@@ -524,9 +536,9 @@ internal/safe/           연결 단위 panic 격리(Recover, Go). 연결마다 �
   IPv6 외부 egress 는 opt-in 오버레이 + 호스트 v6 지원에 의존, SSH 공개키 MITM 불가(패스워드·keyboard-
   interactive 지원, 공개키 전용 서버는 passthrough, 서버의 인증 방식은 사용자를 알기 전에 `root` 로 물어 `Match User` 서버는 판정이 어긋날 수 있음),
   SSH 대화형 입력 필터는 best-effort, 토큰 중간에서 5초 넘게 멈춘 첫 줄은 passthrough(가용성 우선),
-  클라이언트 레그 TLS 하한 1.0(h2 는 1.2+에서만), HTTP 규칙으로 차단할 요청도 업스트림 핸드셰이크는 함, 전송 중 UDP/443 은 block 모드에서 비-QUIC 서비스도 차단, 투명 인터셉트라 닫힌 포트가 열린 듯 보임,
+  클라이언트 레그 TLS 하한 1.0(h2 는 1.2+에서만), HTTP 규칙으로 차단할 요청도 업스트림 핸드셰이크는 함, 전송 중 UDP/443 은 block_for_fallback 모드에서 비-QUIC 서비스도 차단, 투명 인터셉트라 닫힌 포트가 열린 듯 보임,
   IPv6 는 항상 터널로 받되 외부 경로가 있을 때만 가로채고 없으면 즉시 거부(클라이언트는 IPv4 로 폴백),
-  QUIC 모드는 부팅 시 결정(`QUIC_MODE` 환경변수 → `BLOCK_QUIC` → proxy.yaml `quic_mode` → block); h3 mitm 은 원 IP 미복원으로 IP ACL·bypass 불가(SNI·포트는 적용),
+  QUIC 모드는 부팅 시 결정(`QUIC_MODE` 환경변수 → `BLOCK_QUIC` → proxy.yaml `quic_mode` → block_for_fallback); h3 inspect 는 원 IP 미복원으로 IP ACL·bypass 불가(SNI·포트는 적용),
   MySQL 은 `max_query_bytes`(기본 64 MiB) 초과 쿼리를 무검사 릴레이(차단 규칙 미적용, `inspected:false` 로깅),
   SSH 호스트 키가 하나라 서버 구분·키 변경 감지는 프록시의 TOFU 에 의존,
   레거시 스위트는 그것 없이는 맺을 수 없는 업스트림에만 쓰며(순방향 비밀성 없음은 서버의 한계), 피어는 최대 253 개,

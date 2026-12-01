@@ -77,12 +77,7 @@ FirstSpeaker, PeekHello, Splice, Reset, CloseAfterReply, CountingConn, IsLocalAd
 아래 항목은 이 문서의 규칙(= PRD)과 현재 코드가 다릅니다. 코드를 규칙에 맞게 고치고, 고친 항목은 이 목록에서 지우세요.
 README·ARCHITECTURE 는 현재 동작을 설명하므로 함께 고칩니다. 목록에 있다고 해서 규칙을 예전 동작으로 되돌리지 마세요.
 
-- [ ] 대상 선별(`intercept`)에 프로토콜 조건 추가(§6.4). 지금은 CIDR·포트·도메인만 조합합니다.
-- [ ] `quic_mode` 값을 `passthrough`·`block_for_fallback`·`inspect` 로(§7.1). 지금은 `block`·`mitm`·`passthrough` 입니다.
-- [ ] SSH 세션 차단은 `SSH_MSG_USERAUTH_BANNER` 후 인증 실패, exec 차단 메시지는 stderr(§10.2). 지금은 none 인증 후 세션
-  출력(stdout)입니다.
-- [ ] 인스펙션하지 않는 TLS 의 차단은 TLS `access_denied` alert(§10.2). 지금은 프록시 인증서로 종단한 뒤 응답합니다.
-- [ ] 클라이언트 첫 데이터 대기 기본 300ms(§6.2). 지금은 600ms 입니다.
+- (현재 없음)
 
 ## 유지해야 할 동작 (하나하나가 실제로 겪은 버그입니다 — 회귀시키지 마세요)
 
@@ -262,9 +257,14 @@ SSH:
   거부하는 SFTP 서버로서 응답합니다.
 - **차단 응답(§10.2):** 세션 전체 차단(서버·사용자 규칙, 연결 규칙에 걸린 SSH)은 `SSH_MSG_USERAUTH_BANNER` 로 사유를 보낸 뒤
   인증을 실패시킵니다. 그 뒤 클라이언트가 보내는 비밀번호는 업스트림에 보내지도, 로그에 남기지도, 보관하지도 말고 버립니다.
-  채널 종류(`direct-tcpip`·`tcpip-forward` 등) 차단은 `SSH_MSG_CHANNEL_OPEN_FAILURE`(ADMINISTRATIVELY_PROHIBITED)와 설명 문자열입니다.
-  shell·exec·subsystem 은 session 채널 위의 요청이므로 요청을 거부하고, exec 는 stderr 메시지와 exit-status 1 로 끝냅니다. PuTTY
-  같은 클라이언트에서도 오류 창 없이 사유가 보여야 합니다(AC-12).
+  사용자 규칙은 사용자 이름을 아는 인증 콜백에서 `ssh.BannerError` 로(사용자마다 한 번), 연결 전체 차단(`RejectConn`)은
+  `BannerCallback` 으로 보냅니다(none 을 건너뛰는 클라이언트도 첫 요청에서 받음). `RejectConn` 은 남은 방식으로 `publickey` 만 알려
+  클라이언트가 비밀번호를 묻지 않게 합니다 — 어차피 성공할 수 없는 연결에서 자격증명을 받지 않기 위해서입니다.
+  채널 단위 응답은 그 동작이 SSH 에서 어떤 메시지로 오는지에 따릅니다. 채널 open(`direct-tcpip`, 되돌려 여는 `forwarded-tcpip`)은
+  `SSH_MSG_CHANNEL_OPEN_FAILURE`(ADMINISTRATIVELY_PROHIBITED)와 설명 문자열입니다. `tcpip-forward` 는 글로벌 요청이라
+  `SSH_MSG_REQUEST_FAILURE` 이고, 이 메시지에는 설명 필드가 없으므로 사유는 감사 로그에 남깁니다. shell·exec·sftp 는 이미 열린 session
+  채널 위의 요청이라 채널 open 실패로 응답할 수 없습니다. shell·exec 는 stderr 메시지와 exit-status 1 로 끝내고, sftp 는 각 요청을
+  사유를 담은 `SSH_FX_PERMISSION_DENIED` 로 거부합니다. PuTTY 같은 클라이언트에서도 오류 창 없이 사유가 보여야 합니다(AC-12).
 - `shellGuard` 는 네트워크 쓰기를 하는 동안 절대 락을 쥐고 있지 않으며, 에코되지 않은 입력은 절대
   로그에 남기지 않습니다.
 - **SFTP 는 open·read·write·remove·rename 의 대상 경로와 바이트 수를 기록합니다(§9.3).** read·write 는 패킷마다 남기지 말고
@@ -333,7 +333,9 @@ MySQL:
   `version` 없는 정책(빈 파일)은 거부합니다. 매처 없는 규칙·빈 목록도 거부하며 전체 매칭은 `host: "*"` 처럼 명시합니다.
   `intercept`(대상 선별과 수동 bypass 목록)는 정책 파일에 둡니다(§7.2). 예전 위치(proxy.yaml)는 목록이 조용히 사라지지 않도록 경고와
   함께 받고, 두 파일에 모두 있으면 거부합니다. 대상 선별 규칙은 목적지 CIDR·포트·도메인(와일드카드)·
-  프로토콜을 조합합니다(§6.4).
+  프로토콜(`tls`·`http`·`ssh`·`mysql`, 탐지한 값)을 조합합니다(§6.4). 프로토콜을 모르는 침묵 흐름에서 `Intercepted` 를 부르지 말고
+  `MayIntercept` 로 거른 뒤 프로토콜이 드러나면 판정하세요. 프로토콜·SNI 조건을 "맞지 않음"으로 미리 판정하면 침묵하다가 말하는
+  클라이언트가 선별을 피합니다.
 - **규칙은 처음 일치한 enforce 규칙이 이깁니다. monitor 규칙은 평가를 멈추지 않습니다**(dry-run 추가가 아래의 차단 규칙을
   끄면 안 됨). 가려진 규칙 검사(`covers`)는 거짓 양성이 없어야 합니다: `command_regex` 규칙은 셸 입력 줄에도 적용되므로
   채널 규칙에는 가려지지 않습니다.

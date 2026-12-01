@@ -74,7 +74,7 @@ TLS 세션은 TLS 종단에서 복호화된 뒤 탐지기로 돌아가 평문 �
 
 ### 3.1 WireGuard 구현 방식
 
-두 방식 모두 허용하되, 선택한 방식과 근거를 README에 적는다.
+아래 두 방식과 표 아래의 조합을 허용하되, 선택한 방식과 근거를 README에 적는다.
 
 | 항목 | A. 커널 WireGuard + TPROXY | B. userspace (wireguard-go + gVisor netstack) |
 | --- | --- | --- |
@@ -84,6 +84,8 @@ TLS 세션은 TLS 종단에서 복호화된 뒤 탐지기로 돌아가 평문 �
 | 이그레스 | iptables MASQUERADE | 프록시가 업스트림에 직접 소켓 연결 |
 | 처리 성능 | 높음 | 중간 (Go 단일 프로세스) |
 | 평가 환경 이식성 | 호스트 커널에 따라 달라짐 | 높음 (권장) |
+
+WireGuard 구현(커널 모듈, wireguard-go)과 가로채기 방식(커널 netfilter, netstack)은 서로 독립적이다. 따라서 wireguard-go를 TUN 장치로 실행하고 커널 netfilter로 가로채는 조합도 허용한다. 이 조합은 WireGuard 모듈이 필요 없는 대신 `/dev/net/tun`과 NET\_ADMIN이 필요하며, 사전 점검(§12.2)은 모듈 대신 `/dev/net/tun`을 확인한다. 가로채기·이그레스·sysctl·MSS는 방식 A의 요구사항을, 피어 반영과 상태 조회는 방식 B(UAPI)의 요구사항을 따른다. netfilter로 가로챌 때 TCP의 원래 목적지는 TPROXY 대신 REDIRECT와 `SO_ORIGINAL_DST`로 얻어도 된다.
 
 ### 3.2 Docker 전제조건
 
@@ -105,7 +107,7 @@ TLS 세션은 TLS 종단에서 복호화된 뒤 탐지기로 돌아가 평문 �
 - 키, 피어 설정 파일, QR 코드 PNG는 개인키를 담으므로 권한 0600(디렉토리 0700)으로 저장하고, 이미지·로그·관리 화면에 개인키를 노출하지 않는다.
 - Endpoint는 환경변수 `WG_ENDPOINT`로 지정한다. 미지정 시 호스트 기본 경로 IP를 자동 탐지해 출력에 표시한다.
 - 탐지한 IP가 사설 대역(RFC 1918, 100.64.0.0/10)이면 NAT 뒤에 있다고 보고, 공인 IP나 DNS 이름을 `WG_ENDPOINT`로 지정하고 UDP 포트를 포워딩하라고 경고한다. IPv6 Endpoint는 `[주소]:포트` 형식으로 쓴다.
-- 리슨 포트는 `WG_PORT`(기본 UDP 51820), 터널 MTU는 `WG_MTU`(기본 1420)로 바꿀 수 있어야 한다. MTU는 언더레이 MTU에서 WireGuard 오버헤드(외부 IPv4 60바이트, IPv6 80바이트)를 뺀 값 이하여야 하며, 예를 들어 언더레이가 1460이면 1400 이하로 둔다.
+- 리슨 포트는 `WG_PORT`(기본 UDP 51820), 터널 MTU는 `WG_MTU`(기본 1420)로 바꿀 수 있어야 한다. MTU는 언더레이 MTU에서 WireGuard 오버헤드(외부 IPv4 60바이트, IPv6 80바이트)를 뺀 값 이하여야 하며, 예를 들어 언더레이가 1460이면 IPv4 Endpoint로 접속할 때는 1400 이하, IPv6 Endpoint로 접속할 때는 1380 이하로 둔다.
 
 생성되는 피어 설정 파일은 아래 항목을 반드시 포함한다.
 
@@ -153,8 +155,8 @@ AllowedIPs = 10.13.13.2/32, fd00:13::2/128
 
 ### 4.3 SSH 호스트 키 기준
 
-- 프록시는 고정된 단일 Ed25519 호스트 키를 사용하며, 재시작 후에도 유지한다. 사용자는 한 번만 신뢰하면 된다.
-- 최초 접속 시 PuTTY 등이 띄우는 호스트 키 확인 창은 정상 동작으로 보며, "오류"로 판정하지 않는다.
+- 프록시는 고정된 단일 Ed25519 호스트 키를 사용하며, 재시작 후에도 유지한다. 어느 서버에 접속하든 사용자가 확인할 fingerprint는 하나다.
+- SSH 클라이언트는 호스트 키를 접속 대상(호스트·포트)별로 저장하므로, 호스트 키 확인 창은 대상 서버마다 처음 접속할 때 한 번씩 뜬다. PuTTY 등이 띄우는 이 확인 창은 정상 동작으로 보며, "오류"로 판정하지 않는다.
 - 호스트 키 fingerprint를 run.sh 출력과 CA 안내 페이지에 공개한다.
 - 실서버 키를 이미 known\_hosts에 저장한 단말은 키 불일치 경고가 뜬다. 평가 전 해당 항목 삭제를 안내한다.
 - 프록시는 업스트림 호스트 키를 TOFU 방식으로 기록하고, 키가 바뀌면 경고를 로깅한다(정책으로 차단 가능).
@@ -242,6 +244,9 @@ HTTP/3 미지원 구현에서 QUIC을 그대로 통과시키면 브라우저 트
   - 클라이언트가 위조 인증서를 거부함 (`unknown_ca`, `bad_certificate` alert): 인증서 피닝 앱
   - 업스트림이 CertificateRequest를 보냄: mTLS
   - 클라이언트가 핸드셰이크를 `ech_required` alert로 거부함: ECH 사용 클라이언트. 프록시는 안쪽 ClientHello를 복호화할 수 없어 바깥 SNI(public_name)로 종단하므로, 실제로 ECH를 쓰던 클라이언트는 핸드셰이크를 마친 뒤 이 alert를 보내고 끊는다. 등록 키의 SNI는 바깥 SNI다. 브라우저는 ECH를 쓰지 않을 때도 GREASE ECH 확장을 보내므로, ClientHello에 ECH 확장이 있다는 것만으로는 등록하지 않는다.
+- 자동 bypass가 인스펙션과 정책을 피하는 수단이 되지 않도록 두 가지 조건을 둔다(§8.1에서 암호 스위트 선택을 막는 것과 같은 이유다).
+  - 인증서 거부(`unknown_ca`, `bad_certificate`)는 그 피어가 최근 24시간 안에 프록시 인증서로 핸드셰이크를 마친 적이 있을 때만 등록한다. Root CA를 설치하지 않은 단말은 모든 사이트에서 같은 alert를 보내므로, 이 조건이 없으면 접속하는 사이트마다 bypass되어 인증서 경고도 없이 감사에서 빠진다. 이런 단말의 거부는 등록하지 않고 CA 미설치로 로깅한다.
+  - 차단 규칙이 적용될 수 있는 대상은 자동 bypass 목록에 있어도 passthrough하지 않는다. 클라이언트가 핸드셰이크를 일부러 실패시켜 정책을 피할 수 없어야 한다.
 - 수동 bypass 목록(금융, OS 업데이트 도메인 등)을 정책 파일에서 관리한다.
 - passthrough·bypass 세션도 5-tuple, SNI, 바이트 수, 지속 시간, bypass 사유를 로깅한다.
 
@@ -266,7 +271,7 @@ HTTP/3 미지원 구현에서 QUIC을 그대로 통과시키면 브라우저 트
 ### 8.3 업스트림 인증서 검증
 
 - 업스트림 인증서는 시스템 신뢰 저장소로 검증한다.
-- 검증에 실패하면 클라이언트에 정상 인증서를 발급하지 않는다. 대신 차단 페이지를 보여주거나 핸드셰이크를 실패시킨다. 프록시가 잘못된 업스트림 인증서를 "세탁"하면 안 되기 때문이다.
+- 검증에 실패하면 업스트림에 요청을 보내지 않고, 업스트림의 응답도 클라이언트에 전달하지 않는다. HTTP 연결은 프록시 인증서로 클라이언트 측을 종단한 뒤 검증 실패 사유를 담은 차단 페이지를 보여주고(차단 페이지를 경고 없이 보여주려면 프록시가 발급한 인증서가 필요하다), HTTP가 아닌 연결은 핸드셰이크를 실패시키거나 아무것도 중계하지 않고 닫는다. 프록시가 잘못된 업스트림 인증서를 "세탁"해 정상 연결처럼 보이게 하면 안 되기 때문이다.
 - TLS 1.2, 1.3을 지원한다. 1.0, 1.1은 업스트림 연결에서 허용하지 않는다(설정으로 완화 가능).
 
 ### 8.4 공통 적용
@@ -306,7 +311,7 @@ HTTP/1.1과 HTTP/2는 필수, SSE와 WebSocket은 확장, MySQL과 SSH는 권장
 
 - 프록시는 클라이언트에게는 SSH 서버, 업스트림에게는 SSH 클라이언트로 동작하는 이중 세션 구조다.
 - 패스워드 인증은 클라이언트가 입력한 값으로 업스트림 인증을 중계하고, 실패 시 동일한 실패 응답을 돌려준다.
-- 지원 채널: `session`(shell, exec, `sftp` subsystem), `direct-tcpip`(-L), `tcpip-forward`/`forwarded-tcpip`(-R).
+- 지원 채널: `session`(shell, exec, `sftp` subsystem), `direct-tcpip`(-L), `forwarded-tcpip`(-R). -R은 클라이언트의 `tcpip-forward` 글로벌 요청으로 시작하고, 서버가 `forwarded-tcpip` 채널을 되돌려 연다.
 - SFTP 패킷을 파싱해 open, read, write, remove, rename 대상 경로와 바이트 수를 기록한다.
 - 업스트림 호스트 키 처리는 §4.3을 따른다.
 
@@ -331,9 +336,15 @@ HTTP/1.1과 HTTP/2는 필수, SSE와 WebSocket은 확장, MySQL과 SSH는 권장
 | WebSocket | HTTP와 동일 (Upgrade 요청 기준) | Upgrade 거부 후 403 응답 |
 | MySQL | 쿼리 정규식, 명령 종류(DROP, TRUNCATE 등), 대상 서버, 사용자 | ERR\_Packet(예: 오류 코드 1227, SQLSTATE 42000)에 차단 사유를 담아 반환. 연결은 유지 |
 | SSH 세션 | 대상 서버, 사용자 | `SSH_MSG_USERAUTH_BANNER`로 차단 사유 표시 후 인증 실패 |
-| SSH 채널 | 채널 종류(shell, exec, sftp, direct-tcpip), 포워딩 목적지 | `SSH_MSG_CHANNEL_OPEN_FAILURE`(ADMINISTRATIVELY\_PROHIBITED) + 설명 문자열. exec는 stderr 메시지와 exit-status 1 |
+| SSH 채널 | 채널 종류(shell, exec, sftp, direct-tcpip, tcpip-forward), 포워딩 목적지 | 채널 종류에 따라 다름 (아래) |
 | 비인스펙션 TLS | SNI, 목적지 | TLS `access_denied` alert |
 | 기타 TCP/UDP | 목적지 CIDR, 포트 | TCP RST 또는 ICMP unreachable |
+
+SSH 채널 규칙의 차단 응답은 SSH 프로토콜에서 해당 동작이 어떤 메시지로 오는지에 따라 달라진다.
+
+- `direct-tcpip`(채널 open): `SSH_MSG_CHANNEL_OPEN_FAILURE`(ADMINISTRATIVELY\_PROHIBITED) + 설명 문자열.
+- shell, exec, sftp: 이미 열린 `session` 채널 위의 요청이므로 채널 open 실패로 응답할 수 없다. shell과 exec는 stderr 메시지와 exit-status 1로 끝낸다. sftp는 각 SFTP 요청을 사유를 담은 `SSH_FX_PERMISSION_DENIED` 상태로 거부한다.
+- `tcpip-forward`(글로벌 요청): `SSH_MSG_REQUEST_FAILURE`. 이 메시지에는 설명 필드가 없으므로 사유는 감사 로그에 남긴다. 서버가 되돌려 여는 `forwarded-tcpip` 채널도 같은 규칙으로 거부한다.
 
 ### 10.3 정책 파일 예시
 
@@ -475,11 +486,11 @@ run.sh가 생성하는 `clients/`, `certs/`, 키 저장 볼륨은 제출 저장�
 
 | 항목 | 영향 | 대응 또는 결정 필요 사항 |
 | --- | --- | --- |
-| 평가 단말 Root CA 설치 여부 | "경고 없는 TLS" 기준 불충족 | 평가 절차에 CA 설치 단계 포함 여부 결정 필요 (미결) |
+| 평가 단말 Root CA 설치 여부 | "경고 없는 TLS" 기준 불충족. HSTS 적용 사이트는 브라우저가 경고를 무시하고 진행하는 것도 허용하지 않아 접속 자체가 막힘 | 평가 절차에 CA 설치 단계 포함 여부 결정 필요 (미결) |
 | QUIC 기본 처리 모드 | `passthrough`면 감사 누락, `block_for_fallback`이면 일부 앱 지연 | `quic_mode` 기본값 결정 필요 (미결) |
-| 평가 호스트에 WireGuard 커널 모듈 없음 | 커널 방식 기동 실패 | userspace 방식 권장, 또는 자동 폴백 |
+| 평가 호스트에 WireGuard 커널 모듈 없음 | 커널 방식 기동 실패 | userspace 방식 권장, 또는 wireguard-go로 자동 폴백 (§3.1) |
 | 평가 네트워크에서 UDP 도달 불가 | VPN 연결 불가 | `WG_PORT` 변경 가능, 사전 점검에서 경고 |
-| HSTS preload·피닝 앱 | 복호화 불가 | 자동 bypass + 메타데이터 로깅 (§7.2) |
+| 인증서 피닝 앱·mTLS·ECH | 복호화 불가 (HSTS preload 사이트는 Root CA를 신뢰하는 단말에서 정상 복호화되므로 해당하지 않음) | 자동 bypass + 메타데이터 로깅 (§7.2) |
 | SSH 공개키 인증 | 원리상 중계 불가 | 범위 외로 명시, 에이전트 포워딩 연동은 우대 |
 | 개인정보·통신비밀 관련 법적 이슈 | 컴플라이언스 위반 가능 | 사용자 고지·동의 절차, 로그 보존 기간과 접근 권한 정책 수립 |
 | 평가용 업스트림 도달성 | Full-Tunnel이라 클라이언트 로컬 LAN의 MySQL·SSH 서버도 VPN 서버를 거쳐야 하므로, 서버에서 닿지 않으면 테스트 실패 | 평가 대상 서버를 VPN 서버에서 도달 가능한 곳에 두고, 내부 대상은 내부망 보호 허용 목록에 등록 (§5) |
