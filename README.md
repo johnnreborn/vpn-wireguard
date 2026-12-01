@@ -109,7 +109,7 @@ PresharedKey 와 새 DNS·IPv6 주소가 추가되었으므로 **예전 `wg-conf
 터널 안의 서비스와 접근 통제:
 
 - **DNS**(`10.13.13.1:53`, UDP·TCP): 업스트림(`dns.upstreams`)으로 전달하며 질의·응답을 로깅합니다. 응답의 IP→도메인 대응을
-  피어별로 TTL 동안 기억해 호스트 식별(TLS SNI → HTTP Host → DNS 대응 → 목적지 IP)에 씁니다. DoH/DoT 는 그대로 통과하며, 이때는 SNI 로 식별합니다.
+  피어별로 TTL 동안 기억해 호스트 식별(TLS SNI → HTTP Host → DNS 대응 → 목적지 IP)에 씁니다. DoH/DoT 는 따로 구분하지 않고 일반 TLS 로 처리하며(인스펙션 대상이면 복호화), 터널 DNS 를 거치지 않으므로 SNI 로 식별합니다.
 - **내부망 보호**: 피어 간 직접 통신, VPN 호스트, Docker 내부 네트워크, 사설·링크 로컬 대역, 클라우드 메타데이터를 차단하고
   기록합니다(`rule_id`: `builtin:peer-isolation`, `builtin:vpn-host`, `builtin:internal-network`, `builtin:cloud-metadata`). 예외는
   `10.13.13.1` 의 DNS·웹 페이지와 `internal_network.allow` 에 등록한 대상뿐입니다. **LAN 의 MySQL·SSH 서버를 시험하려면 여기에 등록하세요.**
